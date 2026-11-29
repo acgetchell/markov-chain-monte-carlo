@@ -36,8 +36,8 @@ and [RRT #285](https://github.com/acgetchell/research-repo-tools/issues/285).
 The active report uses one shared inventory check. The retired Bash classifier,
 v1 declarations, reports and experiment bytes are preserved in the
 [v0.5.2 checkout](https://github.com/acgetchell/markov-chain-monte-carlo/tree/v0.5.2).
-The release tracker owns the first active report and archive checks after publication.
-See [MCMC #229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+The [v0.5.3 validation record](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+documents the first active report and archive checks after publication.
 
 The locked development environment, isolated release runners, and reusable Dependabot workflow use v0.3.2.
 `just release-preflight COMMIT` checks the prepared source and committed benchmark outputs against the original acquisition before merge.
@@ -165,8 +165,9 @@ job start-to-completion intervals, including setup and cleanup.
 The November 9 main package job spent 22:30 in setup and 0:12 in Cargo package
 verification. The earlier runs used different revisions and cache states are
 unclassified, so these observations do not quantify the effect of splitting the
-jobs or enabling the compilation cache. Record matched cold and warm evidence
-for the adoption revision in [#229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+jobs or enabling the compilation cache. The
+[matched comparison for the adoption revision](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+records the cache state, setup time and validation time for each job.
 
 ### Release flow and Actions consistency (#220, #223, #231)
 

@@ -71,6 +71,8 @@ For the reviewed adoption revision, the maintainer must retain:
 
 ## Release tracking
 
-Implementation issues #176, #182, #220, #223 and #231 are closed. Record hosted
-timings, live release validation and downstream resolution for v0.5.3 in the
-[active release tracker, #229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+Record hosted timings, publication evidence and downstream resolution in the
+release tracker for the version being published. For v0.5.3, implementation
+issues #176, #182, #220, #223 and #231 are closed, and the
+[completed validation record](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+contains the signed-source evidence, benchmark archive and registry checksum.
