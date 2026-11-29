@@ -190,10 +190,10 @@ compatible published predecessor.
 
 #### Starting an approved series
 
-Live series initialization is blocked in RRT 0.3.2. Registry approval rejects
-the previously accepted candidate once its own tag appears in published history.
-Use the following procedure after a published fix passes consumer verification.
-[RRT #274](https://github.com/acgetchell/research-repo-tools/issues/274)
+RRT 0.3.3 can verify the accepted candidate after its immutable GitHub Release
+joins the series, provided its tag, commit, workload contract, and preceding
+history match the original acquisition. Use this procedure for a separately
+reviewed new series. [RRT #274](https://github.com/acgetchell/research-repo-tools/issues/274)
 
 1. Before measurement, put the suite declaration at `benchmark-series/ID.toml`.
    Use schema 5 and omit the schedule for the inaugural release. Set
@@ -243,20 +243,20 @@ outside the declared outputs requires fresh acquisition, including documentation
 The publisher receipt binds the generated report and history. Preflight
 reproduces the README section, CSV, and SVG from the measured release identities.
 
-`just release-stage` stages four inert assets against the authenticated mutable
-draft. `just release-benchmarks "$TAG"` dispatches `Release Benchmarks` at that tag
-with the independently recorded transfer. Checkout-free jobs fetch and attach
-exact original IDs/hashes; the read-only checkout verifies and derives the archive
-without sampling. The immutable verified handoff is selected by artifact ID,
-digest and original attempt. Identical retries retain existing assets; conflicts
-stop without overwrite.
+`just release-stage` stages the canonical benchmark archive, its policy,
+the acceptance containing the publication receipt, and the signed Cargo archive as one RRT batch.
+`just release-benchmarks "$TAG"` dispatches verification for the exact receipt digest. A checkout-free
+job receives the original asset IDs and bytes through RRT. The read-only
+checkout verifies the retained acquisition and acceptance without sampling.
+Identical staging retries reuse the original assets and reject conflicts.
 
 The candidate archive retains the complete paired schedule, every original
 Criterion raw file required by the measurement declaration, source/host/toolchain provenance, and the final acceptance
 binding. It preserves both trials and all 22 workloads rather than reducing the
-release asset to the README subset. After review, `just release-publish "$TAG"`
-publishes the immutable GitHub Release. The separate `just release-upload "$TAG"`
-dispatches Cargo publication with the reviewed acceptance before deployment approval.
+release asset to the README subset. `just release-review "$TAG"` freezes the
+receipt digest before `just release-publish "$TAG"` publishes the immutable
+GitHub Release through RRT. `just release-upload "$TAG"` dispatches Cargo
+publication with the same receipt and reviewed acceptance.
 Actions handoffs last 30 days; release assets are durable. Preserve the external
 owner and its independent backup for recovery.
 
@@ -277,7 +277,7 @@ uv run --locked --group dev research-repo-tools release evidence archive inspect
 
 Use the retained complete run and report for performance comparisons. Keep both
 trials and their provenance together.
-[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.2/docs/candidate-reuse-api.md#public-interfaces)
+[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/candidate-reuse-api.md#public-interfaces)
 
 Timing ratios and marginal bounds do not establish significance, convergence, mixing,
 or effective sample size. Research comparisons need invariant-distribution or equilibrium

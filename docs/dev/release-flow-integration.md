@@ -6,6 +6,8 @@ commit `560b8dd736cdc83441e888e36c25dc5ddc069fea`, and the registry
 `research-repo-tools==0.2.9` distribution used for the original integration.
 The [shared maintenance record](shared-maintenance-migration.md) tracks supplier upgrades.
 The executable procedure lives in [RELEASING.md](../RELEASING.md).
+The signed Cargo archive and reviewed RRT batch follow
+[CDT's adoption in #336](https://github.com/acgetchell/causal-triangulations/pull/336).
 
 ## Command and ownership map
 
@@ -18,10 +20,10 @@ The executable procedure lives in [RELEASING.md](../RELEASING.md).
 | `release-status` | Inspect retained checkpoint, owner, acceptance, ref, and hosted state; print a continuation without advancing it | Disposable local and provider fixtures |
 | `tag TAG [OWNER] [SELECTION] [--commit SHA] [--force]` | Require reviewed acceptance and run shared tag preflight with managed Cargo | Source-bound review, command wiring and failed-prerequisite tests |
 | Tag push / Prepare GitHub release | Read-only `release assets plan`, checkout-free `release assets prepare-authenticated`, original run/attempt receipt and durable journal | Installed CLI path, real writer transport, partial-effect/recovery fixtures |
-| `release-stage` / `release-benchmarks TAG` | Original four inert asset IDs/hashes, exact tag dispatch, verification and attachment without measurement | Actual inline writer/receiver, retry/conflict and dispatch tests |
-| `release-publish TAG` / `release-upload TAG` | Publish immutable reviewed draft; separate explicit Cargo dispatch with independent transfer and full acceptance SHA-256 | Real shared publishing assertions and operator-selection tests |
-| Protected `crates-io` job | Same approval artifact ID/digest/current attempt, full acceptance recheck, registry absence, then OIDC and nonbuilding Cargo upload | Actual shell failure guards and frozen-selection tests |
-| Post-upload `release-verify TAG [TARGET]` | Check the release and exact registry version. Supplying the captured target also pins the release ID and tag commit. | Installed CLI regression for drift during registry polling |
+| `release-stage` / `release-benchmarks TAG` | Stage one batch with the canonical benchmark and signed crate; verify the same receipt in the exact tag workflow | Installed RRT receipt reader, retry/conflict and dispatch tests |
+| `release-review TAG` / `release-publish TAG` | Freeze the original receipt digest after verification; RRT rechecks the exact inventory and publishes the draft | Real shared publication and operator-selection tests |
+| Protected `crates-io` job | Same approval artifact and run attempt, signed archive reproduction, acceptance recheck, registry absence, then OIDC and Cargo upload | Shell failure guards, archive and frozen-selection tests |
+| Post-upload `release-verify TAG [TARGET]` | Require the exact crates.io checksum to match the immutable release crate. The captured target also pins the release ID and tag commit. | Installed CLI regressions for checksum mismatch and release drift |
 | `actions-check` / `update-actions` | Offline coupled pin validation and shared update with one policy/scope | Installed-package partial-pin rejection and CI wiring tests |
 
 The release adapter follows the tagged reference protocol. MCMC declarations
@@ -34,10 +36,13 @@ The diagnostic workspace remains available. The v0.5.2 tag preserves the
 [v1 evidence](https://github.com/acgetchell/markov-chain-monte-carlo/tree/v0.5.2/docs/performance/v1) and its
 [original validation recipe](https://github.com/acgetchell/markov-chain-monte-carlo/blob/v0.5.2/justfile).
 
-The supported Cargo guarantee is signed source. The final trusted main-push
-attempt owns verification builds; Step 2 consumes its signed evidence.
-Cargo later repackages the same clean, revalidated source with
-`--locked --no-verify`; byte-identical producer archive promotion is not claimed.
+The final trusted main-push attempt retains the matching archive bytes from
+the two package checks. The checkout-free signer authenticates the producer
+artifact and signs its archive manifest. Registry approval reproduces the
+signed archive and its tool identities in a disposable build container. The
+upload image independently packages the read-only checkout before authentication.
+A fresh instance receives the short-lived token for `cargo publish --locked --no-verify`.
+RRT checks the registry checksum against the immutable crate.
 
 The release path uses complete candidate archives with the full paired run. The
 historical two-file asset inspector has its own command and evidence boundary.
@@ -57,15 +62,17 @@ For the reviewed adoption revision, the maintainer must retain:
    default/all-feature package verification and signed evidence. On clean final
    main, run `just release-evidence` before creating any tag.
 3. During the actual release, the Step 1 owner/raw bytes and final acceptance,
-   authenticated draft receipt, staged asset IDs/hashes, attachment run/attempt,
+   authenticated draft receipt, staged receipt and review digest, verification run/attempt,
    and approval artifact/publication/registry evidence.
-4. Cold bootstrap and composed-job elapsed time for the new draft, attachment
+4. Cold bootstrap and composed-job elapsed time for the draft, verification
    and publication jobs, including setup and dependency authentication. Compare
    each measured duration with its own workflow job timeout to establish hosted
    margin.
 
 ## Release tracking
 
-Implementation issues #176, #182, #220, #223 and #231 are closed. Record hosted
-timings, live release validation and downstream resolution for v0.5.3 in the
-[active release tracker, #229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+Record hosted timings, publication evidence and downstream resolution in the
+release tracker for the version being published. For v0.5.3, implementation
+issues #176, #182, #220, #223 and #231 are closed, and the
+[completed validation record](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+contains the signed-source evidence, benchmark archive and registry checksum.

@@ -5,7 +5,7 @@ workflow = ".github/workflows/ci.yml"
 workflow-name = "CI"
 branch = "main"
 artifact-prefix = "release-evidence"
-guarantee = "signed-source"
+guarantee = "cargo-archive"
 path-in-vcs = ""
 
 [[jobs]]
@@ -30,9 +30,9 @@ runner-labels = [ "windows-latest" ]
 
 [[jobs]]
 name = "package"
-steps = [ "Verify published dependency provenance", "Verify clean default and all-feature packages" ]
+steps = [ "Verify published dependency provenance", "Verify clean default and all-feature packages", "Record the verified Cargo archive", "Upload verified Cargo package" ]
 runner-labels = [ "ubuntu-latest" ]
 
 [signing-job]
 name = "release-evidence"
-steps = [ "Capture successful validation identities", "Sign original main validation evidence", "Retain the signature bundle", "Upload signed validation evidence" ]
+steps = [ "Authenticate the original package handoff", "Sign the original Cargo manifest", "Retain the signature bundle", "Upload signed Cargo evidence" ]

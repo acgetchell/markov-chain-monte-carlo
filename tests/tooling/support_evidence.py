@@ -1,16 +1,23 @@
 """Independent release evidence and provider fixtures shared by consumer tests."""
 
+import gzip
 import hashlib
+import io
 import json
+import os
 import shlex
 import subprocess
+import tarfile
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from research_repo_tools import release_assets, release_evidence, release_interfaces, release_validation
+from research_repo_tools import release_assets, release_evidence, release_interfaces, release_publishing, release_validation
+from research_repo_tools.cli import main as shared_main
+from research_repo_tools.evidence import deterministic_json
+from research_repo_tools.process import run_command
 from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
 from research_repo_tools.release_interfaces import load_evidence_policy
 from tooling import release_candidate as candidate
@@ -33,6 +40,7 @@ NATIVE_GATES = tuple((name, steps, 201 + index) for index, (name, steps) in enum
 NATIVE_RUNNERS = {name: list(labels) for name, labels in POLICY.validation.runner_labels}
 assert POLICY.signing_job is not None
 SIGNING_STEPS = POLICY.signing_job[1]
+CARGO_TOOLS = {"cargo": "cargo 1.100.0 (fixture)", "rustc": "rustc 1.100.0 (fixture)"}
 
 
 def install_clean_checkout(patch: pytest.MonkeyPatch, checkout: Path, commit: str) -> None:
@@ -57,19 +65,41 @@ def install_clean_checkout(patch: pytest.MonkeyPatch, checkout: Path, commit: st
     patch.setattr(release_assets, "run_command_bytes", git)
 
 
-def install_transfer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: ReleaseTarget, payloads: dict[str, bytes], digests: tuple[str, str]
-) -> dict[str, Any]:
-    """Install the inert provider for the actual workflow fetch and attachment steps."""
-    data: dict[str, Any] = {
-        "schema": 1,
-        "target": json.loads(serialize_release_target(target)),
-        "acquisition": digests[0],
-        "publication": digests[1],
-        "assets": {},
+def cargo_package(version: str, commit: str, *, extra: bytes = b"") -> bytes:
+    """Create real Cargo archive metadata and exact deterministic bytes."""
+    package = "markov-chain-monte-carlo"
+    prefix = f"{package}-{version}"
+    files = {
+        ".cargo_vcs_info.json": deterministic_json({"git": {"sha1": commit}, "path_in_vcs": ""}),
+        "Cargo.toml": f'[package]\nname = "{package}"\nversion = "{version}"\n'.encode(),
+        "README.md": b"Cargo evidence fixture\n" + extra,
     }
-    for identifier, (role, payload) in enumerate(payloads.items(), 1):
-        data["assets"][role] = {"name": f"candidate-{role}.bin", "id": identifier, "sha256": hashlib.sha256(payload).hexdigest()}
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(f"{prefix}/{name}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return gzip.compress(output.getvalue(), mtime=0)
+
+
+def staging_receipt(target: ReleaseTarget, payloads: dict[str, bytes]) -> dict[str, Any]:
+    """Construct the public RRT staging format independently of production."""
+    inputs = {name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()} for name, data in payloads.items()}
+    return {
+        "schema": "research-repo-tools/release-asset-batch/v1",
+        "state": "complete",
+        "target": json.loads(serialize_release_target(target)),
+        "inputs": inputs,
+        "assets": {name: {"id": identifier, **item} for identifier, (name, item) in enumerate(inputs.items(), 1)},
+        "dependencies_sha256": "d" * 64,
+    }
+
+
+def install_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: ReleaseTarget, payloads: dict[str, bytes]) -> dict[str, Any]:
+    """Install provider responses under the real RRT receipt reader."""
+    data = staging_receipt(target, payloads)
+    observed = deepcopy(data["assets"])
     for key, value in {
         "RUNNER_TEMP": str(tmp_path),
         "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -89,38 +119,65 @@ def install_transfer(
         return GitHubRelease(
             repository=candidate.REPOSITORY,
             tag=target.tag,
-            identifier=data["target"]["release_id"],
+            identifier=target.release_id,
             draft=True,
             immutable=False,
             prerelease=False,
-            assets=tuple((item["name"], item["id"], len(payloads[role]), item["sha256"]) for role, item in data["assets"].items()),
+            assets=tuple((name, item["id"], item["size"], item["sha256"]) for name, item in observed.items()),
+            asset_states=tuple((item["id"], "uploaded") for item in observed.values()),
             title=target.tag,
         )
 
-    def download(_root: Path, _repository: str, _tag: str, name: str, destination: Path, *, expected_sha256: str, **_kwargs: object) -> None:
+    def download(_root: Path, repository: str, identifier: int, limit: int) -> bytes:
+        assert repository == target.repository
         calls.append("download")
-        role = next(role for role, item in data["assets"].items() if item["name"] == name)
-        assert hashlib.sha256(payloads[role]).hexdigest() == expected_sha256
-        destination.write_bytes(payloads[role])
+        name = next(name for name, item in observed.items() if item["id"] == identifier)
+        assert limit == observed[name]["size"]
+        return payloads[name]
 
-    def upload(_root: Path, _repository: str, _tag: str, path: Path, *, target: ReleaseTarget, **_kwargs: object) -> None:
-        assert target.release_id == 42
-        assert path.read_bytes() == payloads["archive"]
-        calls.append("upload")
-
-    monkeypatch.setattr("research_repo_tools.release_assets.revalidate_release_target", release)
-    monkeypatch.setattr("research_repo_tools.release_assets.download_release_asset", download)
-    monkeypatch.setattr("research_repo_tools.release_assets.publish_release_asset", upload)
-    return {"data": data, "payloads": payloads, "calls": calls, "target": target, "release": release, "download": download}
+    monkeypatch.setattr("research_repo_tools.release_staging._observe_release_target", release)
+    monkeypatch.setattr("research_repo_tools.release_staging._download", download)
+    monkeypatch.setattr(candidate, "revalidate_release_target", release)
+    return {"data": data, "observed": observed, "payloads": payloads, "calls": calls, "target": target, "release": release}
 
 
-def workflow_python(tmp_path: Path, job: str) -> Path:
-    """Extract the job's Python heredoc into a temporary script and return its path for the caller to execute."""
+def fetch_staged_assets(root: Path, transfer: bytes, digest: str, monkeypatch: pytest.MonkeyPatch) -> int:
+    """Run the workflow shell and replay its exact argv against the installed RRT CLI."""
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release-benchmarks.yml").read_bytes())
-    step = next(item for item in workflow["jobs"][job]["steps"] if "<<'PY'" in item.get("run", ""))
-    script = tmp_path / f"{job}.py"
-    script.write_text(step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0], encoding="utf-8", newline="\n")
-    return script
+    step = next(item for item in workflow["jobs"]["fetch"]["steps"] if "release assets receive" in item.get("run", ""))
+    script = "uv() { printf '%s\\0' \"$@\"; }\n" + step["run"]
+    result = run_command(
+        "bash",
+        ["--noprofile", "--norc", "-euc", script],
+        cwd=root,
+        env={
+            **{key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "SHELLOPTS", "BASHOPTS"}},
+            "TRANSFER": transfer.decode(),
+            "TRANSFER_SHA256": digest,
+        },
+        check=False,
+    )
+    if result.returncode:
+        return result.returncode
+    argv = result.stdout.split("\0")
+    assert argv[: argv.index("release")] == [
+        "run",
+        "--no-config",
+        "--no-project",
+        "--isolated",
+        "--managed-python",
+        "--exclude-newer",
+        "2026-11-27T20:53:45Z",
+        "--with",
+        f"research-repo-tools=={TOOLING_VERSION}",
+        "python",
+        "-I",
+        "-m",
+        "research_repo_tools",
+    ]
+    with monkeypatch.context() as scoped:
+        scoped.chdir(root)
+        return shared_main(argv[argv.index("release") : -1])
 
 
 class EvidenceProvider:
@@ -167,6 +224,11 @@ class EvidenceProvider:
             "size_in_bytes": 512,
             "workflow_run": {"id": 101, "head_sha": commit, "head_branch": "main", "repository_id": 11, "head_repository_id": 11},
         }
+        self.crate = cargo_package("0.5.42", commit)
+        self.checks: list[dict[str, Any]] = [
+            {"id": index, "name": name, "app": {"id": 15368}, "head_sha": commit, "status": "completed", "conclusion": "success"}
+            for index, name in enumerate((*NATIVE_RUNNERS, "Clippy SARIF Analysis", "Repository Rule SARIF Analysis"), 1)
+        ]
         self.document: dict[str, Any] = {
             "schema": "research-repo-tools/release-evidence/v1",
             "policy": {
@@ -178,7 +240,7 @@ class EvidenceProvider:
                 "required_steps": {name: list(steps) for name, steps, _ in NATIVE_GATES},
                 "runner_labels": deepcopy(NATIVE_RUNNERS),
                 "artifact_prefix": "release-evidence",
-                "guarantee": "signed-source",
+                "guarantee": "cargo-archive",
                 "signing_job": {"release-evidence": list(SIGNING_STEPS)},
                 "path_in_vcs": "",
             },
@@ -194,8 +256,8 @@ class EvidenceProvider:
                 "repository_id": 11,
                 "head_repository_id": 11,
             },
-            "jobs": {name: identifier for name, _, identifier in NATIVE_GATES},
             "package": {"name": "markov-chain-monte-carlo", "version": "0.5.42"},
+            "archive": {"file": "markov-chain-monte-carlo-0.5.42.crate", "sha256": hashlib.sha256(self.crate).hexdigest(), "tools": CARGO_TOOLS},
         }
         self.certificate = {"runInvocationURI": f"https://github.com/{REPOSITORY}/actions/runs/101/attempts/2", "buildTrigger": "push"}
         self.responses: dict[str, Any] = {
@@ -221,17 +283,26 @@ class EvidenceProvider:
     def download(self, repository: str, artifact: dict[str, Any], directory: Path, names: tuple[str, ...], **bounds: int) -> None:
         """Write the independently authored evidence and signature fixture."""
         # ZIP authentication and extraction are covered by the shared package.
-        # This boundary supplies only the adapter's two extracted input files.
+        # This boundary supplies the original extracted package and signer files.
         assert repository == REPOSITORY
         assert artifact["id"] == self.artifact["id"]
-        assert names == ("validation.json", "validation.sigstore.json")
+        assert names == ("validation.json", "validation.sigstore.json", "markov-chain-monte-carlo-0.5.42.crate")
         assert bounds == {"max_bytes": 32 * 1024 * 1024, "max_expanded_bytes": 32 * 1024 * 1024}
         directory.mkdir()
         (directory / "validation.json").write_text(json.dumps(self.document), encoding="utf-8", newline="\n")
         (directory / "validation.sigstore.json").write_text('{"fixture":"signed bundle"}', encoding="utf-8", newline="\n")
+        (directory / names[2]).write_bytes(self.crate)
 
     def install(self, patch: pytest.MonkeyPatch) -> None:
         """Fake authenticated provider services, leaving policy and Git checks real."""
+
+        def check_runs(_root: Path, repository: str, endpoint: str, *, paginate: bool) -> object:
+            assert repository == REPOSITORY
+            assert paginate
+            assert endpoint == f"commits/{self.run['head_sha']}/check-runs?filter=latest&per_page=100"
+            return [{"total_count": len(self.checks), "check_runs": deepcopy(self.checks)}]
+
+        patch.setattr(release_publishing, "_api", check_runs)
         patch.setattr(release_interfaces, "api", self.api)
         patch.setattr(release_validation, "gh", self.gh)
         patch.setattr(release_evidence, "download_artifact", self.download)

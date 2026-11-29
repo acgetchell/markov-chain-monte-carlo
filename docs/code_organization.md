@@ -71,8 +71,9 @@ Update the tree whenever tracked paths or the generated layout change.
 │       ├── osv.yml
 │       ├── prepare-release.yml
 │       ├── publish-crates.yml
-│       ├── rust-clippy.yml
+│       ├── recover-release-draft.yml
 │       ├── release-benchmarks.yml
+│       ├── rust-clippy.yml
 │       ├── semgrep-sarif.yml
 │       └── zizmor.yml
 ├── .gitignore
@@ -294,12 +295,12 @@ Update the tree whenever tracked paths or the generated layout change.
 - `docs/assets/` — tracked images and other documentation media referenced from README or topic guides.
   Regenerate the analysis guide's rank and ESS figures with `just diagnostic-plots-figures`, and the Ising figure with `just notebook-ising-figure`.
 - `tooling/` — declarative stepping inventories, compatibility policy, example output contracts, shared report paths, and scientific prose.
-  `release_candidate.py` retains la-stack v0.5.4's operator selection protocol and binds sealed asset identities to draft publication.
-  Published RRT owns evidence verification, archive handling and staging.
+  `release_candidate.py` preserves acquisition recovery, records the maintainer's evidence selection, and checks published assets against the reviewed receipt.
+  Published RRT owns acquisition, evidence verification, archive handling, staging and draft publication.
   `draft-receipt.toml` declares the exact authenticated draft producer/writer jobs and steps.
   `performance-publication.toml` selects the reviewed README workloads, and `performance-release.toml` binds publication to the prepared release pair.
   Semgrep's dependency pin, compatibility overrides, and lockfile belong to the root Python environment.
-  `release-evidence.toml` binds trusted main-push jobs, native runner labels, successful steps and the signer to the shared signed-source verifier.
+  `release-evidence.toml` binds trusted main-push jobs, native runner labels, successful steps and the signer to the shared signed Cargo archive verifier.
   Published shared setup and fixture checks select the scanner from the locked consumer environment; the temporary version adapter from #222 is retired.
   `measurement-release-signal.toml` owns complete-run workload policy; `performance-release.toml` connects preparation, acquisition and publication,
   and `performance-publication.toml` selects the README view.

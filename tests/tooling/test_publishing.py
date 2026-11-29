@@ -1,7 +1,9 @@
 """Exercise markov-chain-monte-carlo's published release contract without credentials or uploads."""
 
+import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -48,7 +50,7 @@ def test_publishing_policy_requires_native_scientific_gates_and_the_criterion_as
         "acgetchell/markov-chain-monte-carlo",
     )
     assert tuple((check.name, check.app_id) for check in POLICY.publishing.required_checks) == tuple((name, 15368) for name in CHECKS)
-    assert POLICY.publishing.required_assets == ("markov-chain-monte-carlo-v{version}-criterion-baseline.tar.gz",)
+    assert POLICY.publishing.required_assets == ("markov-chain-monte-carlo-v{version}-criterion-baseline.tar.gz", "markov-chain-monte-carlo-{version}.crate")
     assert POLICY.publishing.expected_title == "tag"
     assert POLICY.publishing.generated_notes
     assert POLICY.publishing.require_immutable
@@ -107,7 +109,11 @@ def release_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         draft=False,
         immutable=True,
         prerelease=False,
-        assets=((f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", 7, 100, "digest"),),
+        assets=(
+            (f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", 7, 100, "b" * 64),
+            (f"markov-chain-monte-carlo-{VERSION}.crate", 8, 120, "c" * 64),
+        ),
+        asset_states=((7, "uploaded"), (8, "uploaded")),
         title=TAG,
         body=changelog.notes(POLICY, TAG)[0],
     )
@@ -154,11 +160,13 @@ def test_installed_gate_checks_generated_body_and_title(
         assert ("release title differs" if mismatch == "title" else "release body differs") in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("drift", ["none", "notes", "tag"])
+@pytest.mark.parametrize("drift", ["none", "notes", "tag", "registry-checksum", "missing-crate"])
 def test_post_upload_verification_rechecks_the_reviewed_release(
     release_event: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], drift: str
 ) -> None:
-    release = replace(release_event["release"], asset_states=((7, "uploaded"),))
+    release = release_event["release"]
+    if drift == "missing-crate":
+        release = replace(release, assets=release.assets[:1], asset_states=release.asset_states[:1])
     commit = COMMIT
     target = tmp_path / "owner's approved target.json"
     target.write_bytes(serialize_release_target(ReleaseTarget(REPOSITORY, TAG, release.identifier, commit, TAG)))
@@ -170,17 +178,23 @@ def test_post_upload_verification_rechecks_the_reviewed_release(
             release = replace(release, body="Edited after upload\n")
         elif drift == "tag":
             commit = "b" * 40
-        return RegistryVersion("crates-io", package, version, present=True)
+        return RegistryVersion("crates-io", package, version, present=True, checksum=("d" if drift == "registry-checksum" else "c") * 64)
 
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
     monkeypatch.setattr(release_publishing, "_remote_commit", lambda *_args: commit)
     monkeypatch.setattr(release_publishing, "wait_for_version", wait)
     workflow = yaml.safe_load(WORKFLOW.read_bytes())
-    recipe = shlex.split(workflow["jobs"]["publish"]["steps"][-1]["run"])[1]
-    command = shlex.split(dry_run(REPO_ROOT, recipe, [TAG, str(target)]).stderr)
+    script = workflow["jobs"]["publish"]["steps"][-1]["run"]
+    values = {"$RELEASE_TAG": TAG, "$RUNNER_TEMP/target.json": str(target)}
+    command = [values.get(arg, arg) for arg in shlex.split(script.replace("\\\n", ""))]
     assert main(["--root", str(REPO_ROOT), *command[command.index("release") :]]) == (0 if drift == "none" else 1)
     if drift != "none":
-        diagnostic = "release body differs from generated changelog notes" if drift == "notes" else "published tag differs from captured source"
+        diagnostic = {
+            "notes": "release body differs from generated changelog notes",
+            "tag": "published tag differs from captured source",
+            "registry-checksum": "expected " + "c" * 64 + " from the retained .crate",
+            "missing-crate": "is missing or empty",
+        }[drift]
         assert diagnostic in capsys.readouterr().err
 
 
@@ -213,7 +227,7 @@ def test_publish_recipe_uses_the_captured_candidate() -> None:
 def test_workflow_requires_approval_revalidation_and_absence_before_oidc() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_bytes())
     assert set(workflow[True]) == {"workflow_dispatch"}
-    assert set(workflow[True]["workflow_dispatch"]["inputs"]) == {"tag", "candidate", "acceptance"}
+    assert set(workflow[True]["workflow_dispatch"]["inputs"]) == {"tag", "candidate", "digest", "acceptance"}
     assert workflow["concurrency"] == {"group": "publish-crates-markov-chain-monte-carlo", "cancel-in-progress": False}
     jobs = workflow["jobs"]
     assert jobs["publish"]["needs"] == "verify"
@@ -225,30 +239,69 @@ def test_workflow_requires_approval_revalidation_and_absence_before_oidc() -> No
     assert "CARGO_REGISTRY_TOKEN" not in yaml.safe_dump(jobs["verify"])
     for job in jobs.values():
         assert job["steps"][0]["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "persist-credentials": False}
-        assert job["steps"][1]["with"]["cache"] == "false"
-        gate = next(step for step in job["steps"] if "just release-receive" in step.get("run", ""))
+        gate = next(step for step in job["steps"] if "just _registry-candidate" in step.get("run", ""))
         assert gate["env"]["CANDIDATE_TRANSFER"] == "${{ inputs.candidate }}"
+        assert gate["env"]["CANDIDATE_DIGEST"] == "${{ inputs.digest }}"
         assert gate["env"]["CANDIDATE_ACCEPTANCE"] == "${{ inputs.acceptance }}"
-        assert 'just release-receive "$RUNNER_TEMP/accepted-candidate" --published' in gate["run"]
-        assert job["steps"][1]["with"]["tool"] == "cargo"
+    assert jobs["verify"]["steps"][1]["with"] == {"cache": "false", "tool": "cargo"}
     steps = jobs["publish"]["steps"]
     assert jobs["verify"]["steps"][3]["id"] == "approval"
     assert jobs["verify"]["steps"][3]["with"]["path"].endswith("/acceptance.json")
     assert steps[2]["env"]["ARTIFACT_DIGEST"] == "${{ needs.verify.outputs.artifact-digest }}"
     assert steps[3]["with"]["artifact-ids"] == "${{ needs.verify.outputs.artifact-id }}"
-    assert '--expected "$RUNNER_TEMP/approved-acceptance/acceptance.json"' in steps[4]["run"]
-    assert 'release registry "$RELEASE_TAG" --expect absent' in steps[4]["run"]
+    assert steps[1]["uses"].startswith("astral-sh/setup-uv@")
+    assert not steps[1]["with"]["enable-cache"]
     assert steps[5]["id"] == "auth"
-    assert steps[6]["run"].endswith("toolchain run --tool cargo -- cargo publish --locked --package markov-chain-monte-carlo --registry crates-io --no-verify")
     assert [index for index, step in enumerate(steps) if "CARGO_REGISTRY_TOKEN" in step.get("env", {})] == [6]
     assert steps[7]["if"] == "${{ !cancelled() && steps.auth.outcome == 'success' }}"
-    assert steps[7]["run"] == 'just release-verify "$RELEASE_TAG" "$RUNNER_TEMP/accepted-candidate/target.json"'
+    assert "--no-config --no-project --isolated" in steps[7]["run"]
+    assert '--publication-only --target "$RUNNER_TEMP/target.json" --require-crate-asset' in steps[7]["run"]
     assert "continue-on-error" not in WORKFLOW.read_text(encoding="utf-8")
-    commands = dry_run(REPO_ROOT, "publish-check").stderr
-    assert commands.count("--package markov-chain-monte-carlo --registry crates-io --dry-run") == 2
-    assert "--all-features" in commands
-    assert "--allow-dirty" not in commands
-    assert "--no-verify" not in commands
+
+
+def test_approved_build_and_upload_use_separate_pinned_containers() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_bytes())["jobs"]
+    steps = jobs["publish"]["steps"]
+    assert all(not step.get("uses", "").startswith("$/") for step in steps)
+    rust = tomllib.loads((REPO_ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    assert jobs["publish"]["env"]["RUSTUP_TOOLCHAIN"] == rust
+    assert re.fullmatch(rf"rust:{re.escape(rust)}-bookworm@sha256:[0-9a-f]{{64}}", jobs["publish"]["env"]["UPLOAD_IMAGE"])
+    recheck = steps[4]["run"]
+    assert recheck.index("docker run") < recheck.index("just _registry-candidate /tmp --expected /approved/acceptance.json")
+    assert recheck.count("src=$GITHUB_WORKSPACE,dst=/source,readonly") == 2
+    assert "dst=/approved,readonly" in recheck
+    assert all(forbidden not in recheck for forbidden in ("docker.sock", "ACTIONS_ID_TOKEN", "CARGO_REGISTRY_TOKEN"))
+    assert "--env GH_TOKEN" in recheck
+    assert recheck.count('"$UPLOAD_IMAGE"') == 2
+    assert "sha256sum --check --status" in recheck
+    assert recheck.count("--env RUSTUP_TOOLCHAIN") == 2
+    assert "--env RUSTUP_TOOLCHAIN" in steps[6]["run"]
+    assert 'release registry "$RELEASE_TAG" --expect absent' in steps[4]["run"]
+    assert "src=$GITHUB_WORKSPACE,dst=/source,readonly" in steps[6]["run"]
+    assert (
+        '--env CARGO_REGISTRY_TOKEN "$UPLOAD_IMAGE" cargo publish --locked --no-verify --package markov-chain-monte-carlo --registry crates-io'
+        in steps[6]["run"]
+    )
+
+
+def test_registry_reproduction_only_requires_the_selected_cargo_tools() -> None:
+    candidate = dry_run(REPO_ROOT, "_registry-candidate", ["work", "--expected", "approved/acceptance.json"]).stderr
+    assert candidate.index("just release-dependency-builds") < candidate.index("just release-reproduce") < candidate.index("just release-receive")
+    assert all(argument in candidate for argument in ('--published "$@"', "--reproduced-archive", "--tools"))
+    reproduce = dry_run(REPO_ROOT, "release-reproduce", ["work/reproduced"]).stderr
+    assert reproduce.count("toolchain run --tool cargo --") == 3
+    assert "toolchain run -- " not in reproduce
+    package_check = shlex.split(dry_run(REPO_ROOT, "publish-check").stderr)
+    assert package_check[package_check.index("toolchain") :] == [
+        "toolchain",
+        "run",
+        "--",
+        "research-repo-tools",
+        "validation",
+        "cargo-package",
+        "--package",
+        "markov-chain-monte-carlo",
+    ]
     preparation = dry_run(REPO_ROOT, "release-dependency-builds").stderr
     managed = [shlex.split(line) for line in preparation.splitlines() if "toolchain run" in line]
     assert len(managed) == 3
@@ -256,7 +309,18 @@ def test_workflow_requires_approval_revalidation_and_absence_before_oidc() -> No
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected_exit"), [("none", 0), ("dependency-builds", 1), ("evidence", 1), ("candidate", 1), ("present", 1), ("unavailable", 2)]
+    ("failure", "expected_exit"),
+    [
+        ("none", 0),
+        ("dependency-builds", 1),
+        ("reproduction", 1),
+        ("candidate", 1),
+        ("image", 1),
+        ("transfer", 1),
+        ("approval", 1),
+        ("present", 1),
+        ("unavailable", 2),
+    ],
 )
 def test_actual_preupload_shell_requires_evidence_and_proven_absence(tmp_path: Path, failure: str, expected_exit: int) -> None:
     workflow = yaml.safe_load(WORKFLOW.read_bytes())
@@ -264,21 +328,33 @@ def test_actual_preupload_shell_requires_evidence_and_proven_absence(tmp_path: P
         step["run"] for step in workflow["jobs"]["publish"]["steps"] if step.get("name") == "Recheck evidence and registry absence after deployment approval"
     )
     marker = tmp_path / "upload-reached"
-    gate = "just() { return 1; }" if failure == "evidence" else "just() { return 0; }"
-    if failure == "dependency-builds":
-        gate = 'just() { [[ "$1" != release-dependency-builds ]]; }'
-    if failure == "candidate":
-        gate = 'just() { [[ "$1" != release-receive ]]; }'
+    failed_recipe = {"dependency-builds": "release-dependency-builds", "reproduction": "release-reproduce", "candidate": "release-receive"}.get(failure, "")
+    gate = f'just() {{ [[ "$1" != {shlex.quote(failed_recipe)} ]]; }}'
+    candidate = dry_run(REPO_ROOT, "_registry-candidate", [str(tmp_path), "--expected", "approved/acceptance.json"]).stderr
+    docker = (
+        'docker() {\n case "${!#}" in\n'
+        f'  *"just _registry-candidate"*) (set -- /tmp --expected /approved/acceptance.json\n{candidate}\n) ;;\n'
+        f'  *"cargo package"*) return {int(failure == "image")} ;;\n'
+        "  *) return 99 ;;\n esac\n}"
+    )
+    receipt = json.dumps({"target": {"tag": TAG}, "assets": {f"markov-chain-monte-carlo-{VERSION}.crate": {"sha256": "a" * 64}}})
+    approval = tmp_path / "approved-acceptance" / "acceptance.json"
+    approval.parent.mkdir()
+    approval.write_bytes(b"original acceptance")
     registry_exit = expected_exit if failure in {"present", "unavailable"} else 0
     registry = f"uv() {{ return {registry_exit}; }}"
-    script = f"{gate}\n{registry}\n{script}\ntouch {shlex.quote(marker.as_posix())}"
+    script = f"{gate}\n{registry}\n{docker}\n{script}\ntouch {shlex.quote(marker.as_posix())}"
     result = run_command(
         "bash",
         ["--noprofile", "--norc", "-euc", script],
         env={
             **{key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "SHELLOPTS", "BASHOPTS"}},
             "RELEASE_TAG": TAG,
-            "CANDIDATE_TRANSFER": '{"schema": 1}',
+            "CANDIDATE_TRANSFER": receipt,
+            "CANDIDATE_DIGEST": "b" * 64 if failure == "transfer" else hashlib.sha256(receipt.encode()).hexdigest(),
+            "CANDIDATE_ACCEPTANCE": "b" * 64 if failure == "approval" else hashlib.sha256(approval.read_bytes()).hexdigest(),
+            "GITHUB_WORKSPACE": tmp_path.as_posix(),
+            "UPLOAD_IMAGE": "fixture-image",
             "RUNNER_TEMP": tmp_path.as_posix(),
         },
         check=False,
@@ -331,6 +407,7 @@ def test_shared_release_interface_matches_released_reference() -> None:
         "release",
         "verify",
         "v9.0.0",
+        "--require-crate-asset",
         "--attempts",
         "7",
         "--interval",
@@ -348,7 +425,7 @@ def test_shared_release_interface_matches_released_reference() -> None:
         "### 5. Publish the README performance snapshot",
         "## Step 2: Publish after the PR is merged",
         "### 5. Wait for the draft GitHub release",
-        "### 6. Attach accepted benchmarks and review the draft",
+        "### 6. Stage and review the release batch",
         "### 7. Publish the reviewed draft and approve Cargo publication",
         "### 8. Verify registry availability and downstream resolution",
     ]
@@ -373,6 +450,8 @@ def test_visibility_uses_isolated_supplier_and_explicit_release_identities() -> 
         settings.package,
         "--required-asset",
         settings.required_assets[0].format(version=VERSION),
+        "--required-asset",
+        settings.required_assets[1].format(version=VERSION),
         "--attempts",
         "7",
         "--interval",

@@ -19,17 +19,17 @@ dev = [
     "actionlint-py==1.7.12.25",
     "pytest",
     "ruff",
-    "semgrep==1.186.0",
+    "semgrep==1.187.0",
     "tomli-w",
     "ty",
 ]
 notebook = [
-    "research-repo-tools[notebooks,python-tools]==0.3.2",
+    "research-repo-tools[notebooks,python-tools]==0.3.3",
     "matplotlib>=3.11.2",
     "polars>=2.0.0",
 ]
 
-tooling = [ "research-repo-tools[python-tools]==0.3.2" ]
+tooling = [ "research-repo-tools[python-tools]==0.3.3" ]
 
 [tool.research-repo-tools.changelog]
 owner = "acgetchell"
@@ -52,7 +52,7 @@ required-checks = [
     { name = "Clippy SARIF Analysis", app-id = 15368 },
     { name = "Repository Rule SARIF Analysis", app-id = 15368 },
 ]
-required-assets = [ "markov-chain-monte-carlo-v{version}-criterion-baseline.tar.gz" ]
+required-assets = [ "markov-chain-monte-carlo-v{version}-criterion-baseline.tar.gz", "markov-chain-monte-carlo-{version}.crate" ]
 
 [tool.research-repo-tools.release]
 date-policy = "declared"
@@ -104,7 +104,7 @@ inherit-python-tools = true
 dprint = "0.65.0"
 gitleaks = "8.30.1"
 osv-scanner = "2.7.1"
-rumdl = "0.3.5"
+rumdl = "0.3.9"
 
 [tool.research-repo-tools.toolchain.cargo]
 cargo-audit = "0.23.0"
@@ -252,7 +252,7 @@ python_classes = [ "Test*" ]
 python_functions = [ "test_*" ]
 
 [tool.uv]
-required-version = "==0.13.9"
+required-version = "==0.13.10"
 package = false
 default-groups = [ "dev", "notebook" ]
 # Semgrep requires its wheel-bundled native engine.

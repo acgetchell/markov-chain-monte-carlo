@@ -1,6 +1,7 @@
 """Consumer gates exercised through the installed exact-commit evidence verifier."""
 
 import json
+import runpy
 import shutil
 import subprocess
 from pathlib import Path
@@ -8,9 +9,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import yaml
-from research_repo_tools import release_evidence
+from research_repo_tools import release_evidence, release_validation
 from research_repo_tools.just_inspect import inspect_justfile
 from research_repo_tools.release_interfaces import load_evidence_policy
+
+from tests.tooling.support_evidence import CARGO_TOOLS, cargo_package
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -22,7 +25,7 @@ POLICY = load_evidence_policy(ROOT / "tooling/release-evidence.toml")
 
 
 @pytest.fixture
-def retained_evidence(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Callable[[str], Any]]:
+def retained_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], Callable[[str], Any]]:
     """Inert GitHub transport; use the real manifest and selection implementations."""
     repository = {"id": 17, "full_name": REPOSITORY}
     run = {
@@ -80,16 +83,20 @@ def retained_evidence(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], 
         assert endpoint == "actions/artifacts/41"
         return state["artifact"]
 
-    state["manifest"] = release_evidence.create_evidence_manifest(POLICY, "0.5.2", COMMIT, 29, 1, read)
+    crate = tmp_path / "markov-chain-monte-carlo-0.5.2.crate"
+    crate.write_bytes(cargo_package("0.5.2", COMMIT))
+    state["crate"] = crate
+    state["manifest"] = release_evidence.create_evidence_manifest(POLICY, "0.5.2", COMMIT, 29, 1, read, archive=crate, tools=CARGO_TOOLS)
 
     def download(repository_name: str, identity: dict[str, Any], directory: Path, names: tuple[str, ...], **limits: int) -> None:
         assert repository_name == REPOSITORY
         assert identity["id"] == 41
-        assert names == ("validation.json", "validation.sigstore.json")
+        assert names == ("validation.json", "validation.sigstore.json", crate.name)
         assert limits == {"max_bytes": release_evidence.MAX_BYTES, "max_expanded_bytes": release_evidence.MAX_BYTES}
         directory.mkdir()
         (directory / names[0]).write_bytes(state["manifest"])
         (directory / names[1]).write_bytes(b"inert signature fixture")
+        (directory / names[2]).write_bytes(state.get("retained_crate", crate.read_bytes()))
 
     def signature(subject: Path, bundle: Path, *args: object, **kwargs: object) -> None:
         assert subject.read_bytes() == state["manifest"]
@@ -114,7 +121,14 @@ def test_installed_verifier_accepts_pre_tag_evidence_and_frozen_recheck(retained
     assert parsed["run"]["run_attempt"] == 1
     assert parsed["artifact"]["id"] == 41
     assert set(parsed["jobs"]) == {name for name, _ in POLICY.validation.required_steps} | {"release-evidence"}
-    assert release_evidence.verify_release_evidence(POLICY, "0.5.2", COMMIT, read, expected=selected) == selected
+    packages: list[bytes] = []
+    assert (
+        release_evidence.verify_release_evidence(
+            POLICY, "0.5.2", COMMIT, read, expected=selected, reproduced_archive=state["crate"], reproduced_tools=CARGO_TOOLS, collect_crate=packages.append
+        )
+        == selected
+    )
+    assert packages == [state["crate"].read_bytes()]
     assert len(state["signatures"]) == 2
 
 
@@ -186,6 +200,62 @@ def test_installed_verifier_rejects_ineligible_main_evidence(retained_evidence: 
         release_evidence.verify_release_evidence(POLICY, "0.5.2", COMMIT, read)
 
 
+def test_signed_evidence_rejects_a_replaced_original_crate(retained_evidence: tuple[dict[str, Any], Callable[[str], Any]]) -> None:
+    state, read = retained_evidence
+    state["retained_crate"] = cargo_package("0.5.2", COMMIT, extra=b"modified file")
+    with pytest.raises(ValueError, match="retained evidence differs"):
+        release_evidence.verify_release_evidence(POLICY, "0.5.2", COMMIT, read)
+
+
+@pytest.mark.parametrize("drift", ["none", "attempt", "artifact", "archive"])
+def test_checkout_free_signer_authenticates_the_producer_handoff(
+    retained_evidence: tuple[dict[str, Any], Callable[[str], Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    state, read = retained_evidence
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
+    step = next(item for item in workflow["jobs"]["release-evidence"]["steps"] if item.get("name") == "Authenticate the original package handoff")
+    script = tmp_path / "signer.py"
+    script.write_text(step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0], encoding="utf-8", newline="\n")
+    for key, value in {
+        "GITHUB_RUN_ID": "29",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "VALIDATED_ATTEMPT": "2" if drift == "attempt" else "1",
+        "GITHUB_SHA": COMMIT,
+        "PACKAGE_NAME": state["crate"].name,
+        "ARTIFACT_ID": "41",
+        "ARTIFACT_DIGEST": ("x" if drift == "artifact" else "b") * 64,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(tmp_path)
+    producer = {**state["artifact"], "name": "cargo-producer-29-1"}
+
+    def api(endpoint: str, *, repository: str) -> Any:
+        assert repository == REPOSITORY
+        return producer if endpoint == "actions/artifacts/41" else read(endpoint)
+
+    def download(repository: str, artifact: dict[str, Any], directory: Path, names: tuple[str, ...]) -> None:
+        assert repository == REPOSITORY
+        assert artifact["id"] == producer["id"]
+        assert names == ("validation.json", state["crate"].name)
+        directory.mkdir()
+        (directory / names[0]).write_bytes(state["manifest"])
+        crate = cargo_package("0.5.2", COMMIT, extra=b"substituted bytes") if drift == "archive" else state["crate"].read_bytes()
+        (directory / names[1]).write_bytes(crate)
+
+    monkeypatch.setattr(release_validation, "api", api)
+    monkeypatch.setattr(release_validation, "download_artifact", download)
+    destination = tmp_path / "cargo-promotion"
+    if drift == "none":
+        runpy.run_path(str(script))
+        assert (destination / "validation.json").read_bytes() == state["manifest"]
+        assert (destination / state["crate"].name).read_bytes() == state["crate"].read_bytes()
+    else:
+        diagnostic = {"attempt": "different attempt", "artifact": "handoff identity changed", "archive": "does not bind the original Cargo archive"}[drift]
+        with pytest.raises(ValueError, match=diagnostic):
+            runpy.run_path(str(script))
+        assert destination.exists() == (drift == "archive")
+
+
 @pytest.mark.parametrize("change", ["attempt", "artifact", "version"])
 def test_approval_cannot_select_replacement_evidence(retained_evidence: tuple[dict[str, Any], Callable[[str], Any]], change: str) -> None:
     state, read = retained_evidence
@@ -205,7 +275,7 @@ def test_approval_cannot_select_replacement_evidence(retained_evidence: tuple[di
 def test_declared_policy_covers_real_workflow_steps_and_native_hosts() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_bytes())
     jobs = workflow["jobs"]
-    assert POLICY.guarantee == "signed-source"
+    assert POLICY.guarantee == "cargo-archive"
     assert POLICY.signing_job is not None
     for name, steps in (*POLICY.validation.required_steps, POLICY.signing_job):
         job = jobs["build" if name.startswith("build (") else name]
@@ -220,6 +290,7 @@ def test_declared_policy_covers_real_workflow_steps_and_native_hosts() -> None:
     signer = jobs["release-evidence"]
     assert signer["permissions"] == {"contents": "read", "actions": "read", "attestations": "write", "id-token": "write"}
     assert not any(step.get("uses", "").startswith("$/") for step in signer["steps"])
+    assert not any("actions/checkout@" in step.get("uses", "") for step in signer["steps"])
     upload = signer["steps"][-1]["with"]
     assert upload["name"] == "release-evidence-${{ github.run_id }}-${{ github.run_attempt }}"
     assert upload["retention-days"] == 30

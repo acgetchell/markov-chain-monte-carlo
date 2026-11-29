@@ -1,9 +1,6 @@
-"""Exercise local ownership and actual hosted handoff code without credentials."""
+"""Exercise the actual shared handoff and MCMC's review and registry policy."""
 
 import hashlib
-import json
-import runpy
-import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -12,103 +9,101 @@ from typing import Any
 
 import pytest
 from research_repo_tools import release_publishing, release_staging
-from research_repo_tools.config import load as load_config
+from research_repo_tools.cli import main as shared_main
+from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.registry import RegistryVersion
-from research_repo_tools.release_assets import GitHubRelease, ReleasePublicationUnknownError, ReleaseTarget, serialize_release_target
+from research_repo_tools.release_assets import GitHubRelease, ReleaseTarget, serialize_release_target
 from tooling import release_candidate as candidate
 
-from tests.tooling.support_evidence import install_transfer, workflow_python
+from tests.tooling.support_evidence import fetch_staged_assets, install_transfer
 
-ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
 TAG = "v0.5.3"
+CRATE = candidate.crate_name(TAG)
+BENCHMARK = candidate.archive_name(TAG)
 
 
 @pytest.fixture
 def transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Supply explicit independent assertions and provider bytes, never timings."""
+    """Select the four release assets and independent provider observations."""
     target = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
-    payloads = {role: (role + "\r\n").encode() + b"\xff" for role in candidate.ROLES}
-    return install_transfer(tmp_path, monkeypatch, target, payloads, ("b" * 64, "c" * 64))
+    payloads = {name: name.encode() + b"\r\n\xff" for name in ("policy.json", "acceptance.json", BENCHMARK, CRATE)}
+    return install_transfer(tmp_path, monkeypatch, target, payloads)
 
 
-@pytest.mark.parametrize("failure", ["none", "ref", "commit", "asset-id", "archive", "acceptance"])
-def test_actual_writer_handoff_rejects_replacement_before_upload(
-    transfer: dict[str, Any],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    data, payloads = transfer["data"], transfer["payloads"]
-    monkeypatch.setenv("CANDIDATE_TRANSFER", json.dumps(data))
-    runpy.run_path(str(workflow_python(tmp_path, "fetch")), run_name="__main__")
-    assert {path.stem.split(".")[0]: path.read_bytes() for path in (tmp_path / "incoming-candidate").iterdir()} == payloads
-    directory = tmp_path / "accepted-candidate"
-    directory.mkdir()
-    (directory / "acceptance.json").write_bytes(payloads["acceptance"])
-    (directory / f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz").write_bytes(payloads["archive"])
-    if failure in {"ref", "commit"}:
-        monkeypatch.setenv("GITHUB_REF" if failure == "ref" else "GITHUB_SHA", "changed")
+@pytest.mark.parametrize("failure", ["none", "ref", "commit", "actor", "assumed-digest", "asset-id", "bytes"])
+def test_actual_fetch_handoff_rejects_replacement(transfer: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    payload = deterministic_json(transfer["data"])
+    digest = hashlib.sha256(payload).hexdigest()
+    if failure in {"ref", "commit", "actor"}:
+        monkeypatch.setenv({"ref": "GITHUB_REF", "commit": "GITHUB_SHA", "actor": "GITHUB_TRIGGERING_ACTOR"}[failure], "changed")
+    elif failure == "assumed-digest":
+        digest = "b" * 64
     elif failure == "asset-id":
-        data["assets"]["policy"]["id"] += 100
-    elif failure in {"archive", "acceptance"}:
-        path = directory / ("acceptance.json" if failure == "acceptance" else f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz")
-        path.write_bytes(path.read_bytes() + b"changed")
-    script = workflow_python(tmp_path, "attach")
+        transfer["observed"][BENCHMARK]["id"] += 100
+    elif failure == "bytes":
+        original = transfer["payloads"][BENCHMARK]
+        transfer["payloads"][BENCHMARK] = b"X" + original[1:]
+    output = tmp_path / "incoming-candidate"
+    status = fetch_staged_assets(tmp_path, payload, digest, monkeypatch)
     if failure == "none":
-        runpy.run_path(str(script), run_name="__main__")
-        assert transfer["calls"].count("upload") == 1
+        assert status == 0
+        assert {path.name: path.read_bytes() for path in output.iterdir()} == transfer["payloads"]
     else:
-        with pytest.raises(ValueError, match=r"dispatch differs|asset ID changed|verified artifact differs"):
-            runpy.run_path(str(script), run_name="__main__")
-        assert "upload" not in transfer["calls"]
+        assert status != 0
+        assert not output.exists()
+        if failure in {"ref", "commit", "actor", "assumed-digest", "asset-id"}:
+            assert "download" not in transfer["calls"]
 
 
-@pytest.mark.parametrize("failure", ["duplicate", "missing", "extra", "path", "bool-id", "digest", "alias", "attached", "nonfinite"])
-def test_transfer_parser_rejects_invalid_assertions(transfer: dict[str, Any], failure: str) -> None:
+@pytest.mark.parametrize(
+    ("failure", "diagnostic"),
+    [
+        ("duplicate", "duplicate JSON key"),
+        ("missing", "asset inventory"),
+        ("extra", "asset inventory"),
+        ("state", "complete RRT"),
+        ("legacy", "complete RRT"),
+        ("bool-id", "asset identity or size"),
+        ("digest", "full SHA-256"),
+        ("alias", "distinct IDs"),
+        ("input", "input selection"),
+        ("dependencies", "SHA-256"),
+        ("oversize", "size"),
+        ("repository", "this repository"),
+        ("title", "exact release title"),
+    ],
+)
+def test_consumer_parser_rejects_invalid_receipt_fields(transfer: dict[str, Any], failure: str, diagnostic: str) -> None:
     data = transfer["data"]
     if failure == "missing":
-        del data["assets"]["archive"]
+        del data["assets"][BENCHMARK]
     elif failure == "extra":
-        data["unexpected"] = True
-    elif failure == "path":
-        data["assets"]["archive"]["name"] = "../archive"
+        data["assets"]["other.tar.gz"] = data["assets"][BENCHMARK]
+    elif failure == "state":
+        data["state"] = "staging"
+    elif failure == "legacy":
+        data["schema"] = 1
     elif failure == "bool-id":
-        data["assets"]["archive"]["id"] = True
+        data["assets"][BENCHMARK]["id"] = True
     elif failure == "digest":
-        data["acquisition"] = "short"
+        data["assets"][BENCHMARK]["sha256"] = "short"
     elif failure == "alias":
-        data["assets"]["archive"]["id"] = 1
-    elif failure == "attached":
-        data["assets"]["attached"] = {"name": f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", "id": 9, "sha256": "d" * 64}
-    elif failure == "nonfinite":
-        data["target"]["release_id"] = float("inf")
-    payload = json.dumps(data)
+        data["assets"][BENCHMARK]["id"] = data["assets"]["policy.json"]["id"]
+    elif failure == "input":
+        data["inputs"][BENCHMARK]["sha256"] = "0" * 64
+    elif failure == "dependencies":
+        del data["dependencies_sha256"]
+    elif failure == "oversize":
+        data["assets"][BENCHMARK]["size"] = data["inputs"][BENCHMARK]["size"] = 2**60
+    elif failure in {"repository", "title"}:
+        data["target"]["repository" if failure == "repository" else "expected_title"] = "acgetchell/other" if failure == "repository" else "Other release"
+    payload = deterministic_json(data)
     if failure == "duplicate":
-        payload = payload.replace('"schema": 1', '"schema": 1, "schema": 1')
-    diagnostics = {
-        "duplicate": "duplicate JSON key",
-        "missing": "four original assets",
-        "extra": "invalid candidate transfer schema",
-        "path": "safe names",
-        "bool-id": "positive exact IDs",
-        "digest": "full SHA-256",
-        "alias": "distinct names and IDs",
-        "attached": "canonical attached archive",
-        "nonfinite": "nonfinite JSON number",
-    }
-    with pytest.raises(ValueError, match=diagnostics[failure]):
-        candidate.parse_transfer(payload.encode())
-
-
-def test_draft_rejects_publication_transfer_before_reading_transport(transfer: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    data = transfer["data"]
-    data["assets"]["attached"] = {"name": f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", "id": 9, "sha256": data["assets"]["archive"]["sha256"]}
-    monkeypatch.setattr(candidate, "check_release_dependencies", lambda *_args: pytest.fail("wrong transfer must stop before checking dependencies"))
-    output = tmp_path / "output"
-    with pytest.raises(ValueError, match="draft verification requires the original four-asset transfer"):
-        candidate.receive(tmp_path / "checkout", output, json.dumps(data).encode(), source=tmp_path / "missing transport")
-    assert not output.exists()
+        payload = payload.replace(b'"state": "complete"', b'"state": "complete", "state": "complete"')
+        assert payload != deterministic_json(data)
+    with pytest.raises(ValueError, match=diagnostic):
+        candidate.parse_transfer(payload, hashlib.sha256(payload).hexdigest())
 
 
 def test_receive_reports_missing_dispatch_input_before_reading_files(
@@ -127,315 +122,160 @@ def test_receive_reports_missing_dispatch_input_before_reading_files(
     assert not destination.exists()
 
 
-def test_transfer_variants_keep_wire_schema(transfer: dict[str, Any]) -> None:
-    data = transfer["data"]
-    draft = candidate.parse_transfer(json.dumps(data).encode())
-    assert isinstance(draft, candidate.DraftTransfer)
-    assert json.loads(candidate.serialize_transfer(draft)) == data
-    data["assets"]["attached"] = {"name": f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", "id": 9, "sha256": data["assets"]["archive"]["sha256"]}
-    publication = candidate.parse_transfer(json.dumps(data).encode())
-    assert isinstance(publication, candidate.PublicationTransfer)
-    assert publication.original == draft
-    assert json.loads(candidate.serialize_transfer(publication)) == data
-
-
-@pytest.mark.parametrize("field", ["acquisition", "publication"])
-def test_transfer_replacement_preserves_digest_invariants(transfer: dict[str, Any], field: str) -> None:
-    draft = candidate.require_draft_transfer(candidate.parse_transfer(json.dumps(transfer["data"]).encode()))
-    with pytest.raises(ValueError, match="full SHA-256 assertions"):
-        replace(draft, **{field: "not-a-digest"})
-
-
-@pytest.mark.parametrize("field", ["repository", "expected_title"])
-def test_transfer_replacement_preserves_release_identity(transfer: dict[str, Any], field: str) -> None:
-    draft = candidate.require_draft_transfer(candidate.parse_transfer(json.dumps(transfer["data"]).encode()))
-    target = replace(draft.target, **{field: "acgetchell/other" if field == "repository" else "Other release"})
-    with pytest.raises(ValueError, match="this repository and its exact release title"):
-        replace(draft, target=target)
-
-
 @pytest.mark.parametrize("key", ["GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF", "GITHUB_SHA", "GITHUB_REF"])
 def test_dispatch_authentication_precedes_provider_access(transfer: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     monkeypatch.setenv(key, "untrusted")
+    payload = deterministic_json(transfer["data"])
     with pytest.raises(ValueError, match="maintainer's exact workflow/tag dispatch"):
-        candidate.receive(tmp_path / "checkout", tmp_path / "output", json.dumps(transfer["data"]).encode(), source=tmp_path)
+        candidate.receive(tmp_path / "checkout", tmp_path / "output", payload, hashlib.sha256(payload).hexdigest(), source=tmp_path)
     assert transfer["calls"] == []
     assert not (tmp_path / "output").exists()
 
 
-def test_staging_retry_keeps_original_draft_before_any_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.fixture
+def local_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transfer: dict[str, Any]) -> tuple[Path, Path, Path, Path]:
+    """Set up the independently approved inputs and record the retained-crate request."""
     root, owner = tmp_path / "checkout", tmp_path / "owner"
     root.mkdir()
-    owner.mkdir()
     final = candidate.final_directory(owner, SHA, "reviewed")
     final.mkdir(parents=True)
-    for name in ("policy.json", "acceptance.json", "archive.tar.gz"):
-        (final / name).write_bytes(name.encode())
-    for name in ("publication.json", "acquisition.sha256", "publication.sha256"):
+    for name, payload in transfer["payloads"].items():
+        if name != CRATE:
+            (final / name).write_bytes(payload)
+    for name in ("acquisition.sha256", "publication.sha256"):
         (owner / name).write_bytes(b"a" * 64)
-    monkeypatch.setattr(candidate, "verify", lambda *_args, **_kwargs: final / "acceptance.json")
-    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
-    monkeypatch.setattr(candidate, "archive", lambda *_args: final / "archive.tar.gz")
-    monkeypatch.setattr(candidate, "parse_candidate_policy", lambda *_args: SimpleNamespace(tag=TAG))
-    original = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
+    (final / "native.json").write_bytes(b"original signed selection")
     prepared = tmp_path / "prepared-target.json"
-    prepared.write_bytes(serialize_release_target(original))
-    monkeypatch.setattr(candidate, "revalidate_release_target", lambda *_args, **_kwargs: None)
+    prepared.write_bytes(serialize_release_target(transfer["target"]))
+    monkeypatch.setattr(candidate, "preparation_target", lambda *_args, **_kwargs: prepared)
+    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
+    monkeypatch.setattr(candidate, "release_tag", lambda *_args: TAG)
+    monkeypatch.setattr(candidate, "verify_existing", lambda *_args, **_kwargs: final / "acceptance.json")
+    monkeypatch.setattr(candidate, "parse_candidate_policy", lambda *_args: SimpleNamespace(tag=TAG))
+    monkeypatch.setattr(candidate, "archive", lambda *_args: final / BENCHMARK)
+    monkeypatch.setattr("research_repo_tools.dependency_provenance.check_release_dependencies", lambda *_args, **_kwargs: ())
+
+    def retain(arguments: list[str]) -> int:
+        assert arguments[2:6] == ["release", "evidence", "verify", "tooling/release-evidence.toml"]
+        assert Path(arguments[arguments.index("--expected") + 1]).read_bytes() == b"original signed selection"
+        output = Path(arguments[arguments.index("--retain-crate") + 1])
+        output.mkdir(exist_ok=True)
+        (output / CRATE).write_bytes(transfer["payloads"][CRATE])
+        return 0
+
+    monkeypatch.setattr(candidate, "shared_main", retain)
+    return root, owner, final, prepared
+
+
+def test_staging_retry_keeps_original_draft_before_any_upload(
+    local_stage: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, transfer: dict[str, Any]
+) -> None:
+    root, owner, final, prepared = local_stage
+    target = transfer["target"]
 
     def interrupted(*_args: object, **_kwargs: object) -> None:
-        assert (final / "target.json").read_bytes() == serialize_release_target(original)
+        assert (final / "target.json").read_bytes() == serialize_release_target(target)
         message = "interrupted upload"
         raise OSError(message)
 
     monkeypatch.setattr(candidate, "stage_release_assets", interrupted)
     with pytest.raises(OSError, match="interrupted upload"):
-        candidate.stage(root, owner, "reviewed", prepared)
-
-    def replaced(_root: Path, target: ReleaseTarget, **_kwargs: object) -> None:
-        assert target == original
-        message = "original draft no longer exists"
-        raise ValueError(message)
-
-    monkeypatch.setattr(candidate, "revalidate_release_target", replaced)
-    monkeypatch.setattr(candidate, "stage_release_assets", lambda *_args, **_kwargs: pytest.fail("replacement draft must never receive an upload"))
-    with pytest.raises(ValueError, match="original draft no longer exists"):
-        candidate.stage(root, owner, "reviewed", prepared)
-    prepared.write_bytes(serialize_release_target(replace(original, release_id=43)))
+        candidate.stage(root, owner, "reviewed")
+    prepared.write_bytes(serialize_release_target(replace(target, release_id=43)))
     with pytest.raises(ValueError, match="immutable output differs"):
-        candidate.stage(root, owner, "reviewed", prepared)
+        candidate.stage(root, owner, "reviewed")
 
 
-def test_staging_rejects_malformed_owner_digest_before_provider_access(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root, owner = tmp_path / "checkout", tmp_path / "owner"
-    final = candidate.final_directory(owner, SHA, "reviewed")
-    final.mkdir(parents=True)
-    (final / "policy.json").write_bytes(b"policy")
-    (final / "acceptance.json").write_bytes(b"reviewed")
-    (owner / "acquisition.sha256").write_bytes(b"invalid")
-    (owner / "publication.sha256").write_bytes(b"a" * 64)
-    prepared = tmp_path / "target.json"
-    prepared.write_bytes(serialize_release_target(ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)))
-    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
-    monkeypatch.setattr(candidate, "verify", lambda *_args, **_kwargs: pytest.fail("invalid assertions must stop before revalidation"))
-    monkeypatch.setattr(candidate, "revalidate_release_target", lambda *_args, **_kwargs: pytest.fail("invalid assertions must stop before provider access"))
-    with pytest.raises(ValueError, match="full SHA-256 assertions"):
-        candidate.stage(root, owner, "reviewed", prepared)
+@pytest.mark.parametrize("field", ["digest", "commit", "tag", "title"])
+def test_stage_checks_owner_assertions_and_prepared_target_before_writing(
+    local_stage: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, transfer: dict[str, Any], field: str
+) -> None:
+    root, owner, final, prepared = local_stage
+    if field == "digest":
+        (owner / "acquisition.sha256").write_bytes(b"invalid")
+    else:
+        target = transfer["target"]
+        changes = {"commit": {"commit": "b" * 40}, "tag": {"tag": "v9.9.9"}, "title": {"expected_title": "different title"}}[field]
+        prepared.write_bytes(serialize_release_target(replace(target, **changes)))
+    monkeypatch.setattr(candidate, "stage_release_assets", lambda *_args, **_kwargs: pytest.fail("invalid selection must stop before uploading"))
+    diagnostic = "full SHA-256 assertions" if field == "digest" else "staging target differs"
+    with pytest.raises(ValueError, match=diagnostic):
+        candidate.stage(root, owner, "reviewed")
     assert not (final / "target.json").exists()
 
 
-def test_shared_batch_retains_domain_transfer_and_original_asset_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    root, owner = tmp_path / "checkout", tmp_path / "owner"
-    root.mkdir()
-    final = candidate.final_directory(owner, SHA, "reviewed")
-    final.mkdir(parents=True)
-    for name in ("policy.json", "acceptance.json", "archive.tar.gz"):
-        (final / name).write_bytes(name.encode() + b"\r\n\xff")
-    (owner / "publication.json").write_bytes(b"original publication\r\n")
-    for name in ("acquisition.sha256", "publication.sha256"):
-        (owner / name).write_bytes(b"a" * 64)
-    target = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
-    prepared = tmp_path / "target.json"
-    prepared.write_bytes(serialize_release_target(target))
-    monkeypatch.setattr(candidate, "verify", lambda *_args, **_kwargs: final / "acceptance.json")
-    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
-    monkeypatch.setattr(candidate, "archive", lambda *_args: final / "archive.tar.gz")
-    monkeypatch.setattr(candidate, "parse_candidate_policy", lambda *_args: SimpleNamespace(tag=TAG))
-    monkeypatch.setattr("research_repo_tools.dependency_provenance.check_release_dependencies", lambda *_args, **_kwargs: ())
-    assets: dict[str, tuple[str, int, int, str]] = {}
+def test_shared_batch_retains_original_ids_and_signed_crate(
+    local_stage: tuple[Path, Path, Path, Path], monkeypatch: pytest.MonkeyPatch, transfer: dict[str, Any]
+) -> None:
+    root, owner, final, _prepared = local_stage
+    observed = transfer["observed"]
+    observed.clear()
+    target = transfer["target"]
+    calls: list[str] = []
 
-    def release(*_args: object, **_kwargs: object) -> GitHubRelease:
-        return GitHubRelease(
-            repository=candidate.REPOSITORY,
-            tag=TAG,
-            identifier=42,
-            draft=True,
-            immutable=False,
-            prerelease=False,
-            title=TAG,
-            assets=tuple(assets.values()),
-            asset_states=tuple((entry[1], "uploaded") for entry in assets.values()),
-        )
+    def upload(_root: Path, selected: ReleaseTarget, name: str, payload: bytes, **_kwargs: object) -> tuple[str, int, int, str]:
+        assert selected == target
+        assert payload == transfer["payloads"][name]
+        if name in observed:
+            entry = observed[name]
+            return name, int(entry["id"]), int(entry["size"]), str(entry["sha256"])
+        calls.append(name)
+        identifier, size, digest = len(observed) + 1, len(payload), hashlib.sha256(payload).hexdigest()
+        observed[name] = {"id": identifier, "size": size, "sha256": digest}
+        return name, identifier, size, digest
 
-    def upload(_root: Path, observed: ReleaseTarget, name: str, payload: bytes, **_kwargs: object) -> tuple[str, int, int, str]:
-        assert observed == target
-        entry = name, len(assets) + 1, len(payload), hashlib.sha256(payload).hexdigest()
-        return assets.setdefault(name, entry)
-
-    monkeypatch.setattr(candidate, "revalidate_release_target", release)
-    monkeypatch.setattr(release_staging, "_observe_release_target", release)
     monkeypatch.setattr(release_staging, "_upload_asset", upload)
-    transfer_path = candidate.stage(root, owner, "reviewed", prepared)
-    original = transfer_path.read_bytes()
-    assert candidate.stage(root, owner, "reviewed", prepared).read_bytes() == original
-    transfer = candidate.require_draft_transfer(candidate.parse_transfer(original))
-    assert transfer.target == target
-    assert len(assets) == 4
-    assert (final / "staging.json").read_bytes() == (final / "staged-assets.json").read_bytes()
-    for role, assertion in transfer.assets.role_assertions():
-        assert assertion.name == f"markov-chain-monte-carlo-{TAG}-reviewed-candidate-{role}.{'tar.gz' if role == 'archive' else 'json'}"
-        assert assertion.identifier == assets[assertion.name][1]
-    name = next(iter(assets))
-    entry = assets[name]
-    assets[name] = entry[0], 999, entry[2], entry[3]
+    receipt = candidate.stage(root, owner, "reviewed")
+    original = receipt.read_bytes()
+    assert candidate.stage(root, owner, "reviewed").read_bytes() == original
+    selected = candidate.parse_transfer(original, hashlib.sha256(original).hexdigest())
+    assert selected.target == target
+    assert set(selected.assets) == {BENCHMARK, CRATE, "acceptance.json", "policy.json"}
+    assert selected.assets[CRATE][2] == hashlib.sha256((final / "package" / CRATE).read_bytes()).hexdigest()
+    assert (final / "staging.json").read_bytes() == original
+    assert set(calls) == set(selected.assets)
+    observed[BENCHMARK]["id"] = 999
     with pytest.raises(ValueError, match="previously verified asset ID was replaced"):
-        candidate.stage(root, owner, "reviewed", prepared)
-    assert transfer_path.read_bytes() == original
+        candidate.stage(root, owner, "reviewed")
+    assert receipt.read_bytes() == original
 
 
 def test_owner_records_reject_overwrite_and_path_escape(tmp_path: Path) -> None:
-    candidate.freeze(tmp_path, {"record": b"original"})
-    candidate.freeze(tmp_path, {"record": b"original"})
-    with pytest.raises(ValueError, match="immutable output differs"):
-        candidate.freeze(tmp_path, {"record": b"replacement", "other": b"new"})
-    with pytest.raises(ValueError, match="within their record"):
-        candidate.freeze(tmp_path, {"../escaped": b"new"})
-    assert (tmp_path / "record").read_bytes() == b"original"
-    assert not (tmp_path / "other").exists()
-
-
-@pytest.mark.parametrize("field", ["repository", "tag", "commit", "expected_title", "release_id"])
-def test_initial_stage_requires_the_exact_prepared_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
-    root, owner = tmp_path / "checkout", tmp_path / "owner"
+    owner, root = tmp_path / "owner", tmp_path / "checkout"
     root.mkdir()
     owner.mkdir()
-    final = candidate.final_directory(owner, SHA, "reviewed")
-    final.mkdir(parents=True)
-    monkeypatch.setattr(candidate, "verify", lambda *_args, **_kwargs: final / "acceptance.json")
-    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
-    monkeypatch.setattr(candidate, "archive", lambda *_args: final / "archive.tar.gz")
-    monkeypatch.setattr(candidate, "parse_candidate_policy", lambda *_args: SimpleNamespace(tag=TAG))
-    (final / "policy.json").write_bytes(b"owner policy")
-    (final / "acceptance.json").write_bytes(b"reviewed acceptance")
-    for name in ("acquisition.sha256", "publication.sha256"):
-        (owner / name).write_bytes(b"a" * 64)
-    target = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
-    changes = {"repository": "other/repo", "tag": "v9.9.9", "commit": "f" * 40, "expected_title": "edited", "release_id": 43}
-    supplied = replace(target, **{field: changes[field]})
-    prepared = tmp_path / "target.json"
-    prepared.write_bytes(serialize_release_target(supplied))
-
-    def original(_root: Path, observed: ReleaseTarget, **_kwargs: object) -> None:
-        assert observed.release_id == 43
-        message = "original prepared draft no longer exists"
-        raise ValueError(message)
-
-    monkeypatch.setattr(candidate, "revalidate_release_target", original)
-    monkeypatch.setattr(candidate, "stage_release_assets", lambda *_args, **_kwargs: pytest.fail("a different prepared target must receive no uploads"))
-    diagnostic = "original prepared draft no longer exists" if field == "release_id" else "staging target differs"
-    with pytest.raises(ValueError, match=diagnostic):
-        candidate.stage(root, owner, "reviewed", prepared)
+    candidate.freeze(owner, {"record.json": b"original\r\n"})
+    with pytest.raises(ValueError, match="immutable output differs"):
+        candidate.freeze(owner, {"record.json": b"replacement\r\n"})
+    with pytest.raises(ValueError, match="separate from the checkout"):
+        candidate.owner_directory(root, "", root)
+    assert (owner / "record.json").read_bytes() == b"original\r\n"
 
 
-@pytest.mark.parametrize("failure", ["none", "missing-attached", "changed-attached", "title", "mutable", "changed-acceptance", "reviewed-digest"])
-def test_publication_pins_canonical_archive_and_full_acceptance(
-    transfer: dict[str, Any],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    data, payloads = transfer["data"], transfer["payloads"]
-    data["assets"]["attached"] = {"name": f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz", "id": 9, "sha256": data["assets"]["archive"]["sha256"]}
-    payloads["attached"] = payloads["archive"]
-    if failure == "missing-attached":
-        del data["assets"]["attached"]
-        del payloads["attached"]
-    assertions = json.dumps(data).encode()
-    if failure == "changed-attached":
-        data["assets"]["attached"]["id"] = 10
-    if failure == "changed-acceptance":
-        data["assets"]["acceptance"]["sha256"] = "f" * 64
-    root = tmp_path / "checkout"
-    root.mkdir()
-    monkeypatch.setenv("GITHUB_WORKFLOW_REF", f"{candidate.REPOSITORY}/.github/workflows/publish-crates.yml@refs/tags/{TAG}")
-    monkeypatch.setattr(candidate, "check_release_dependencies", lambda *_args: None)
-    monkeypatch.setattr(candidate, "load_config", lambda **_kwargs: None)
-
-    def published(*_args: object, **_kwargs: object) -> GitHubRelease:
-        observed = transfer["release"]()
-        assert isinstance(observed, GitHubRelease)
-        return replace(observed, draft=False, immutable=failure != "mutable", title="wrong" if failure == "title" else TAG)
-
-    monkeypatch.setattr(candidate, "check_reviewed_release", published)
-    monkeypatch.setattr(candidate, "download_release_asset", transfer["download"])
-    monkeypatch.setattr(candidate, "parse_candidate_policy", lambda *_args: None)
-    monkeypatch.setattr(candidate, "load_evidence_policy", lambda *_args: None)
-    monkeypatch.setattr(candidate, "verify_candidate_archive", lambda *_args, **_kwargs: None)
-    selections: list[bytes | None] = []
-
-    def verify(*_args: object, expected: bytes | None, **_kwargs: object) -> bytes:
-        selections.append(expected)
-        accepted = payloads["acceptance"]
-        assert isinstance(accepted, bytes)
-        return accepted
-
-    monkeypatch.setattr(candidate, "verify_candidate_release", verify)
-    output = tmp_path / "accepted"
-    digest = "f" * 64 if failure == "reviewed-digest" else hashlib.sha256(payloads["acceptance"]).hexdigest()
-    if failure == "none":
-        archive = candidate.receive(root, output, assertions, source=candidate.ReviewedAcceptance(digest))
-        assert archive.read_bytes() == payloads["archive"]
-        assert (output / "acceptance.json").read_bytes() == payloads["acceptance"]
-        approved = candidate.ReviewedAcceptance(digest, (output / "acceptance.json").read_bytes())
-        assert candidate.receive(root, output, assertions, source=approved).read_bytes() == payloads["archive"]
-        assert selections == [None, payloads["acceptance"]]
-    else:
-        diagnostic = {
-            "missing-attached": "independently selected canonical archive",
-            "changed-attached": "asset identity changed",
-            "title": "release identity changed",
-            "mutable": "must be immutable",
-            "changed-acceptance": "asset identity changed",
-            "reviewed-digest": "differs from the independently reviewed digest",
-        }[failure]
-        with pytest.raises(ValueError, match=diagnostic):
-            candidate.receive(root, output, assertions, source=candidate.ReviewedAcceptance(digest))
-        assert selections == ([None] if failure == "reviewed-digest" else [])
-        assert not (output / "acceptance.json").exists()
-
-
-@pytest.fixture
-def staged_publication(tmp_path: Path, transfer: dict[str, Any], drift: str) -> tuple[Path, Path, Path, ReleaseTarget]:
-    """Retain the owner's original selection, then attach the canonical archive."""
-    root, owner = tmp_path / "checkout", tmp_path / "owner"
-    root.mkdir()
-    final = candidate.final_directory(owner, SHA, "independent")
-    final.mkdir(parents=True)
-    target = transfer["target"]
-    assert isinstance(target, ReleaseTarget)
-    payloads, data = transfer["payloads"], transfer["data"]
-    (final / "acceptance.json").write_bytes(payloads["acceptance"] + (b"replacement" if drift == "acceptance" else b""))
-    (final / "target.json").write_bytes(serialize_release_target(replace(target, release_id=43) if drift == "prepared-target" else target))
-    (final / "transfer.json").write_bytes(json.dumps(data).encode())
-    payloads["attached"] = payloads["archive"]
-    data["assets"]["attached"] = {"name": candidate.archive_name(TAG), "id": 50, "sha256": data["assets"]["archive"]["sha256"]}
-    return root, owner, final, target
-
-
-@pytest.mark.parametrize("phase", ["dispatch", "attaching", "publish", "upload", "approval", "verify"])
+@pytest.mark.parametrize("phase", ["dispatch", "verifying", "review", "publish", "upload", "approval", "verify"])
 def test_status_finds_publication_phase_without_repeating_a_write(
     tmp_path: Path, transfer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
     final = tmp_path / "owner's final selection"
     final.mkdir()
-    data = transfer["data"]
-    (final / "transfer.json").write_bytes(json.dumps(data).encode())
-    attached = phase != "dispatch"
-    if attached:
-        data["assets"]["attached"] = {"name": candidate.archive_name(TAG), "id": 50, "sha256": data["assets"]["archive"]["sha256"]}
-        transfer["payloads"]["attached"] = transfer["payloads"]["archive"]
+    payload = deterministic_json(transfer["data"])
+    digest = hashlib.sha256(payload).hexdigest()
+    (final / "transfer.json").write_bytes(payload)
+    (final / "target.json").write_bytes(serialize_release_target(transfer["target"]))
     published = phase in {"upload", "approval", "verify"}
-    if published:
-        (final / "publication-transfer.json").write_bytes(json.dumps(data).encode())
+    if published or phase == "publish":
+        (final / "reviewed.sha256").write_bytes(digest.encode())
     release = replace(transfer["release"](), draft=not published, immutable=published)
 
-    def run(_root: Path, workflow: str, tag: str, commit: str, *, event: str = "workflow_dispatch") -> tuple[int, bool, bool] | None:
+    def run(_root: Path, workflow: str, tag: str, commit: str, *, title: str | None = None) -> tuple[int, bool, bool] | None:
         assert (tag, commit) == (TAG, SHA)
         if workflow == "prepare-release.yml":
-            assert event == "push"
             return 77, True, True
-        assert event == "workflow_dispatch"
         assert workflow == ("publish-crates.yml" if published else "release-benchmarks.yml")
-        return {"attaching": (79, False, False), "publish": (79, True, True), "approval": (80, False, False)}.get(phase)
+        if not published:
+            assert title == f"Verify {tag} benchmark receipt {digest}"
+        # A later failed verification cannot invalidate the already reviewed receipt.
+        return {"verifying": (79, False, False), "review": (79, True, True), "publish": (79, True, False), "approval": (80, False, False)}.get(phase)
 
     monkeypatch.setattr(candidate, "workflow_run", run)
     monkeypatch.setattr(candidate, "lookup_release", lambda *_args: release)
@@ -443,7 +283,8 @@ def test_status_finds_publication_phase_without_repeating_a_write(
     context = (str(final.parent), "reviewed")
     expected = {
         "dispatch": ("just", "release-benchmarks", TAG, *context),
-        "attaching": ("gh", "run", "watch", "79", "--repo", candidate.REPOSITORY),
+        "verifying": ("gh", "run", "watch", "79", "--repo", candidate.REPOSITORY),
+        "review": ("just", "release-review", TAG, *context),
         "publish": ("just", "release-publish", TAG, *context),
         "upload": ("just", "release-upload", TAG, *context),
         "approval": ("gh", "run", "view", "80", "--repo", candidate.REPOSITORY),
@@ -454,84 +295,86 @@ def test_status_finds_publication_phase_without_repeating_a_write(
     assert before == {path.name: path.read_bytes() for path in final.iterdir()}
 
 
-@pytest.mark.parametrize(
-    ("drift", "diagnostic"),
-    [
-        ("none", None),
-        ("acceptance", "saved transfer acceptance differs"),
-        ("prepared-target", "saved transfer target differs"),
-        ("asset", "candidate asset identity changed"),
-        ("after-seal", "candidate asset identity changed"),
-        ("during-write", "publication outcome unknown"),
-        ("draft", "release identity differs from captured target"),
-    ],
-)
-def test_publish_requires_the_reviewed_draft_and_assets(
-    staged_publication: tuple[Path, Path, Path, ReleaseTarget],
-    monkeypatch: pytest.MonkeyPatch,
-    transfer: dict[str, Any],
-    drift: str,
-    diagnostic: str | None,
+@pytest.mark.parametrize("failure", ["missing-hosted", "acceptance", "crate", "asset-id", "extra-asset", "none"])
+def test_review_reconciles_hosted_receipt_and_signed_archive(
+    local_stage: tuple[Path, Path, Path, Path], transfer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    root, owner, final, target = staged_publication
-    data, calls = transfer["data"], transfer["calls"]
+    root, owner, final, prepared = local_stage
+    receipt = deterministic_json(transfer["data"])
+    digest = hashlib.sha256(receipt).hexdigest()
+    (final / "target.json").write_bytes(prepared.read_bytes())
+    (final / "transfer.json").write_bytes(receipt)
+    (final / "package").mkdir()
+    (final / "package" / CRATE).write_bytes(b"changed crate" if failure == "crate" else transfer["payloads"][CRATE])
+    if failure == "acceptance":
+        (final / "acceptance.json").write_bytes(b"different local acceptance")
+    if failure == "asset-id":
+        transfer["observed"][BENCHMARK]["id"] += 100
+    if failure == "extra-asset":
+        transfer["observed"]["unreviewed.json"] = {"id": 90, "size": 2, "sha256": "b" * 64}
 
-    def verify(checkout: Path, selected_owner: Path, selection: str, *, commit: str) -> Path:
-        assert (checkout, selected_owner, selection, commit) == (root, owner, "independent", SHA)
-        calls.append("review")
-        return final / "acceptance.json"
+    def hosted(_root: Path, tag: str, commit: str, sha: str) -> tuple[int, bool, bool] | None:
+        assert (tag, commit, sha) == (TAG, SHA, digest)
+        return None if failure == "missing-hosted" else (79, True, True)
 
-    def download(*args: Any, **kwargs: Any) -> None:
-        transfer["download"](*args, **kwargs)
-        if drift == "asset":
-            data["assets"]["policy"]["id"] = 99
+    def verify_archive(path: Path, _policy: object, accepted: bytes, *, target: ReleaseTarget) -> None:
+        assert target == transfer["target"]
+        assert accepted == transfer["payloads"]["acceptance.json"]
+        assert path.read_bytes() == transfer["payloads"][BENCHMARK]
 
-    published: list[str] = []
-    receipt = final / "publication-transfer.json"
-    endpoint = f"repos/{candidate.REPOSITORY}/releases/{target.release_id}"
+    monkeypatch.setattr(candidate, "benchmark_run", hosted)
+    monkeypatch.setattr(candidate, "verify_candidate_archive", verify_archive)
+    if failure == "none":
+        reviewed = candidate.review(root, owner, "reviewed")
+        assert reviewed.read_text(encoding="ascii").strip() == digest
+    else:
+        with pytest.raises(ValueError, match=r"must succeed|differ|identity changed"):
+            candidate.review(root, owner, "reviewed")
+        assert not (final / "reviewed.sha256").exists()
 
-    def publish(command: str, args: list[str], *, cwd: Path, timeout: int) -> subprocess.CompletedProcess[bytes]:
-        assert (command, cwd, timeout) == ("gh", root, 600)
-        assert args == ["api", "--method", "PATCH", endpoint, "--field", "draft=false"]
-        published.append(args[3])
-        if drift == "during-write":
-            data["assets"]["attached"]["id"] = 51
-        return subprocess.CompletedProcess(args, 0, b"{}", b"")
 
-    def lookup(*_args: object) -> GitHubRelease:
+@pytest.mark.parametrize("failure", ["none", "missing-review", "receipt", "acceptance", "target", "extra-asset", "changed-asset", "after-write"])
+def test_rrt_publisher_requires_exact_review_before_mutation(
+    local_stage: tuple[Path, Path, Path, Path], transfer: dict[str, Any], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    root, owner, final, prepared = local_stage
+    receipt = deterministic_json(transfer["data"])
+    digest = hashlib.sha256(receipt).hexdigest()
+    (final / "transfer.json").write_bytes(receipt + (b" " if failure == "receipt" else b""))
+    target = transfer["target"]
+    (final / "target.json").write_bytes(serialize_release_target(replace(target, release_id=43)) if failure == "target" else prepared.read_bytes())
+    if failure != "missing-review":
+        (final / "reviewed.sha256").write_bytes(digest.encode())
+    if failure == "acceptance":
+        (final / "acceptance.json").write_bytes(b"replacement acceptance")
+    if failure == "extra-asset":
+        transfer["observed"]["unreviewed.json"] = {"id": 90, "size": 2, "sha256": "b" * 64}
+    if failure == "changed-asset":
+        transfer["observed"][CRATE]["id"] += 100
+    calls: list[ReleaseTarget] = []
+
+    def publish(_root: Path, selected: ReleaseTarget) -> GitHubRelease:
+        calls.append(selected)
+        if failure == "after-write":
+            transfer["observed"][CRATE]["id"] += 100
         observed = transfer["release"]()
         assert isinstance(observed, GitHubRelease)
-        if drift == "after-seal":
-            assert receipt.is_file()
-            data["assets"]["attached"]["id"] = 51
-        return replace(observed, identifier=43 if drift == "draft" else target.release_id, draft=not published, immutable=bool(published))
+        return replace(observed, draft=False, immutable=True)
 
-    options = candidate.argument_parser().parse_args(["publish", TAG, str(owner), "--selection", "independent"])
-    monkeypatch.setattr(candidate, "release_tag", lambda _root: TAG)
-    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
-    monkeypatch.setattr(candidate, "verify_existing", verify)
-    monkeypatch.setattr(candidate, "revalidate_release_target", transfer["release"])
-    monkeypatch.setattr(candidate, "download_release_asset", download)
-    monkeypatch.setattr(candidate, "load_config", lambda **_kwargs: load_config(root=ROOT))
-    monkeypatch.setattr(candidate, "run_command_bytes", publish)
+    monkeypatch.setattr(candidate, "shared_main", shared_main)
+    monkeypatch.setattr(release_publishing, "run_git_command", lambda *_args, **_kwargs: SimpleNamespace(stdout=SHA))
     monkeypatch.setattr(release_publishing, "check_release_source", lambda *_args, **_kwargs: SHA)
-    monkeypatch.setattr(release_publishing, "lookup_release", lookup)
+    monkeypatch.setattr(release_publishing, "_check_release_source", lambda *_args, **_kwargs: SHA)
+    monkeypatch.setattr(release_publishing, "_check_reviewed_target", transfer["release"])
+    monkeypatch.setattr(release_publishing, "revalidate_release_target", transfer["release"])
     monkeypatch.setattr(release_publishing, "_release_assertions", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr("research_repo_tools.release_assets._gh", lambda *_args: pytest.fail("unexpected provider call"))
-
-    if diagnostic is None:
-        candidate.run_owner_operation(root, options)
-        selected = candidate.require_publication_transfer(candidate.parse_transfer(receipt.read_bytes()))
-        assert (selected.original.target, selected.attached.identifier) == (target, 50)
+    monkeypatch.setattr(release_publishing, "_publish_release", publish)
+    if failure == "none":
+        candidate.publish(root, owner, "reviewed", TAG)
     else:
-        expected = ReleasePublicationUnknownError if drift == "during-write" else ValueError
-        with pytest.raises(expected, match=diagnostic) as failure:
-            candidate.run_owner_operation(root, options)
-        if drift == "during-write":
-            assert "candidate asset identity changed" in str(failure.value.__cause__)
-        assert receipt.exists() == (drift in {"draft", "after-seal", "during-write"})
-    assert published == ([endpoint] if diagnostic is None or drift == "during-write" else [])
-    assert calls[0] == "review"
+        with pytest.raises((ValueError, RuntimeError, FileNotFoundError), match=r"differ|failed with exit|reviewed\.sha256"):
+            candidate.publish(root, owner, "reviewed", TAG)
+    assert calls == ([target] if failure in {"none", "after-write"} else [])
 
 
 @pytest.mark.parametrize("failure", ["missing", "malformed", "replaced"])
@@ -542,7 +385,7 @@ def test_approval_receipt_requires_independent_identity(failure: str) -> None:
     expected = reviewed + b"replacement" if failure == "replaced" else None
     diagnostic = "approval receipt differs" if failure == "replaced" else "independently reviewed full acceptance"
     with pytest.raises(ValueError, match=diagnostic):
-        candidate.ReviewedAcceptance(selected, expected)
+        candidate.ReviewedAcceptance(selected, Path(CRATE), Path("tools.json"), expected=expected)
 
 
 def test_explicit_review_selection_preserves_previous_acceptance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -594,9 +437,10 @@ def test_existing_review_pins_one_commit_and_its_acceptance(tmp_path: Path, monk
 
     def shared(arguments: list[str]) -> int:
         assert arguments[arguments.index("--commit") + 1] == SHA
-        assert Path(arguments[arguments.index("--output") + 1]) == accepted
+        assert "--required-checks" in arguments
+        assert Path(arguments[arguments.index("--output") + 1]) == accepted.with_name("revalidated.json")
         expected = Path(arguments[arguments.index("--acceptance") + 1])
-        assert expected != accepted
+        assert expected == accepted
         assert expected.read_bytes() == previous
         return 0
 

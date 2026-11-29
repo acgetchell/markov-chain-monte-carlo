@@ -10,15 +10,34 @@ to reconcile unexpected or incomplete state before continuing.
 
 The default checkpoint is `target/bench-reports/release-checkpoint`. If you chose
 a different checkout-relative path, pass it to `just release-status --checkpoint PATH`
-and `just performance-resume PATH`. Keep the original preparation and owner.
+and `just performance-resume PATH`. If you selected an owner with
+`--owner-directory`, use `just release-status "$OWNER" --checkpoint PATH`.
+Its resume command passes that same owner to `just performance-resume`.
+Fresh acquisitions reserve the preparation in `$OWNER.pending/preparation.json`
+before timing. RRT captures the complete handoff in `$OWNER` before report
+promotion. Preserve both directories. Older interrupted runs keep their
+preparation directly in `$OWNER` and resume with the same command.
+If preflight fails before RRT creates a checkpoint or retains evidence, correct
+the reported error and retry the fresh acquisition with the same paths.
+If the reservation directory is empty and no checkpoint, owner or raw evidence
+exists, confirm the acquisition process has stopped. Use the `rmdir` command
+printed by `release-status`, then retry with the original checkpoint and owner.
+If the reservation contains the preparation, inspect the original checkpoint
+location and restore its backup before resuming. If the process stopped before
+timing, confirm that no writer is active and no measurements exist. Move the
+whole reservation to an unused backup path. If the checkpoint directory was
+created before its `header.json` was written, preserve that directory, including
+any `.writer` lock, at a second unused backup path. Retry the original fresh
+acquisition once both original paths are clear. For a checkpoint with measured
+units, restore its matching header and resume it.
 RRT reuses complete suite pairs with their original measurement sessions and
 recollects an interrupted pair as a unit.
 
 When the owner directory holds the original preparation and both raw files,
 run `just performance-capture "$OWNER"` at the measured revision. It restores
 missing scratch files from those exact bytes and rejects conflicting files.
-If the callback stopped before saving
-those files, `just performance-capture "$OWNER" --retained-scratch` is available
+If acquisition stopped after retaining the scratch evidence and before saving
+the owner files, `just performance-capture "$OWNER" --retained-scratch` is available
 from the original acquisition checkout with its verified scratch evidence.
 If publication stopped during file replacement, preserve the partial files
 separately. Use the original `publication.json` receipt to identify the expected
@@ -85,16 +104,18 @@ payload, evidence, preparation, policy, and publisher receipt preserve their
 measured revision, sessions, configuration, and SHA-256 digests.
 
 `just release-evidence` binds them to the exact clean merged commit. It retains
-`acceptance.json` in `<owner>/final/<commit>/<selection>/`. The default selection
+`acceptance.json` and the signed Cargo selection in `native.json` under
+`<owner>/final/<commit>/<selection>/`. The default selection
 is `reviewed`. The [evidence policy](../../tooling/release-evidence.toml) binds
 the original main-push run and attempt, signer, required jobs and steps, runner
 labels, and package. A PR, manual dispatch, partial rerun, development
 supplier pin, or expired or changed artifact cannot satisfy this selection.
-The independently configured SARIF checks remain publication gates.
+The independently configured SARIF checks must succeed on that commit before
+the initial acceptance is frozen and on each revalidation.
 
 To recover a moved checkout or choose a named review, pass the original owner
-path and selection explicitly. For staging, leave the optional target empty
-unless recovering an independently retrieved receipt.
+path and selection explicitly. For staging, leave the optional preparation run
+ID empty to discover the original run.
 
 ```bash
 just release-status "$OWNER" "$SELECTION"
@@ -103,10 +124,12 @@ just release-archive "$OWNER" "$SELECTION"
 just tag-preview "$TAG" "$OWNER" "$SELECTION" --commit "$RELEASE_COMMIT"
 just release-stage "$OWNER" "" "$SELECTION"
 just release-benchmarks "$TAG" "$OWNER" "$SELECTION"
+just release-review "$TAG" "$OWNER" "$SELECTION"
 ```
 
 Each line applies to its own phase. `release-archive` is an optional local
-inspection step. Staging builds the same archive from the original records.
+inspection step. Staging derives the same benchmark archive and retrieves the
+original signed Cargo package.
 Use the same owner and selection for tagging, publishing, and upload.
 
 ## Inspect workflow runs
@@ -133,62 +156,98 @@ SARIF Analysis** to the GitHub Actions app and the exact release commit.
 The tag workflow freezes the original validation and notes handoff before a
 checkout-free writer creates the draft. Retain the independent handoff,
 draft-receipt, and draft-state artifact IDs, ZIP digests, and producer run and
-attempt. Automatic staging retrieves and verifies the original receipt. To
-retrieve a receipt from an independently identified original run, use
-`just release-assets retrieve`.
+attempt. Staging retrieves and verifies the original receipt and its native
+selection digest. To select an independently identified original preparation
+run, pass its numeric ID to the same staging command.
 
 ```bash
-just release-assets retrieve tooling/draft-receipt.toml --tag "$TAG" --commit "$RELEASE_COMMIT" \
-  --run-id "$PREPARATION_RUN_ID" --output "$RECEIPT_DIR"
-just release-stage "$OWNER" "$RECEIPT_DIR/target.json" "$SELECTION"
+just release-stage "$OWNER" "$PREPARATION_RUN_ID" "$SELECTION"
 ```
 
 If the writer fails, preserve its state as a unit (`producer.json`,
 `handoff.json`, `draft-receipt.json`, and `target.json` when captured).
 A pending journal may correspond to an existing draft. Recover it through the
-[shared authenticated recovery procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.2/docs/PREPARING_DRAFTS.md#retry-and-recovery).
-Work outside the candidate checkout in a reviewed Actions job and keep the
-same repository/tag concurrency group. A reviewed `--recover-release-id`
-records an existing draft without creating a second one. Automatic preparation
-accepts only the original attempt. A rerun or recreated tag cannot replace it.
-If no trustworthy journal or history is available, reconcile provider state
-before authorizing a write.
+[shared authenticated recovery procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/PREPARING_DRAFTS.md#retry-and-recovery).
+Inspect the provider history to identify the numeric ID of the existing draft.
+Preserve the original producer, handoff, journal and native selection. If any
+are unavailable, stop and reconcile the release with the maintainer.
 
-## Recover attachment or publication
+Dispatch the [recovery workflow](../../.github/workflows/recover-release-draft.yml)
+from protected `main`. Inspect the original ZIP inventory and set `HAS_TARGET`
+to `true` if it contains `target.json`, or `false` if it contains only the producer,
+handoff and journal. A captured journal can precede creation of the target file.
+The job restores the verified state outside the checkout,
+under the original repository/tag concurrency group. RRT rechecks the handoff
+and captures the existing draft ID. The job retains the receipt and target.
 
-Keep the original staging journal, transport records, attached archive, and
-publication transfer. Staging retries use the same draft ID and identical
-bytes. Failed-jobs-only reruns cannot substitute an earlier verification
-attempt. Review the precise failure before retrying. GitHub retains workflow
-artifacts for 30 days.
+```bash
+gh workflow run recover-release-draft.yml --ref main \
+  -f "tag=$TAG" -f "commit=$RELEASE_COMMIT" -f "original_run=$PREPARATION_RUN_ID" \
+  -f "state_artifact=$STATE_ARTIFACT_ID" -f "state_sha256=$STATE_SHA256" \
+  -f "has_target=$HAS_TARGET" -f "release_id=$RELEASE_ID"
+```
 
-Publication freezes the canonical archive ID and digest alongside the four
-transport assets in `publication-transfer.json`. Keep other draft writers
-idle through publication verification. If publication has an uncertain
-result, inspect the captured release ID and its assets before another write.
-Once published, run `just release-upload` with the same tag and retained
-selection. If dispatch or upload is uncertain, inspect the matching workflow
-and verify the exact crate version before retrying.
+Review the successful first dispatch attempt, its workflow at the executed
+commit, and the upload step's artifact ID and ZIP SHA-256. From the accepted
+release checkout, pass those assertions and the **original** draft ID to staging.
 
-If native evidence needs renewal, rerun **all** jobs in the original main-push
-run. Explicitly review a new selection, for example
-`just release-evidence "$OWNER" renewed-ci`. Before publication, use that
-selection for staging and attachment after reconciling any existing archive.
-After publication, preserve the immutable release and original publication
-transfer. For a new dispatch supply the original transfer and the independently
-reviewed SHA-256 of the renewed acceptance to the tagged workflow.
+```bash
+just release-stage-recovered "$RECOVERY_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_SHA256" \
+  "$RELEASE_ID" "$OWNER" "$SELECTION"
+```
+
+This command checks the GitHub run and ZIP, matches the captured receipt to
+the original native selection and draft ID, and stages the normal four assets.
+Every staging retry reauthenticates the same unexpired artifact with GitHub.
+If it expires before staging completes, preserve the journal and record the
+interrupted release on the release tracker for maintainer review. Once staging
+completes, continue with
+`just release-benchmarks "$TAG" "$OWNER" "$SELECTION"` and the normal review.
+
+## Recover staging or publication
+
+Keep the original `staging.json`, `transfer.json`, `reviewed.sha256`, target, and
+input files. Staging retries use the same draft ID and identical bytes. Failed
+job reruns cannot substitute an earlier retrieval attempt. Review the precise
+failure before retrying. GitHub retains workflow artifacts for 30 days.
+
+Keep other draft writers idle through publication verification. If publication
+has an uncertain result, inspect the captured release ID and assets before
+another write. Once published, use the same reviewed receipt for registry
+dispatch. If dispatch or upload is uncertain, inspect the matching workflow
+and verify the registry checksum before retrying.
+
+Before pushing the tag, native evidence can be renewed by rerunning **all**
+jobs in the original main-push run. Review a new selection with
+`just release-evidence "$OWNER" renewed-ci` and use that selection for tagging.
+Once the tag workflow has frozen its handoff, the draft receipt binds the exact
+original `native.json`. Revalidate that selection for staging and publication.
+If it has expired or a later attempt has superseded it, preserve the tag,
+draft and evidence. Obtain maintainer approval for a fresh version and run the
+release checklist from preparation, including acquisition and native validation.
+
+After GitHub publication the immutable transfer also binds the original
+`acceptance.json`. Dispatch registry upload with the exact original acceptance
+digest, transfer and reviewed digest. If those inputs can no longer pass
+verification, hold registry upload and record the incomplete release on the
+release tracker for maintainer disposition.
 
 ```bash
 gh workflow run publish-crates.yml --ref "$TAG" -f "tag=$TAG" \
-  -F "candidate=@$PUBLICATION_TRANSFER" -f "acceptance=$ACCEPTANCE_SHA256"
+  -F "candidate=@$TRANSFER" -f "digest=$REVIEWED_SHA256" -f "acceptance=$ACCEPTANCE_SHA256"
 ```
 
 The verification job freezes the reviewed acceptance. After protected
 environment approval, the upload job rechecks that same artifact ID, digest,
-and run attempt, then confirms the registry version is absent before obtaining
-OIDC credentials. Cargo repackages the revalidated source without building.
-The guarantee is signed source. See
+and run attempt, reproduces the signed archive, and confirms registry absence
+before obtaining OIDC credentials. Cargo repackages the revalidated source
+without building. The final check compares the registry SHA-256 with the
+immutable crate asset. See
 [workflow ownership and hosted validation](release-flow-integration.md).
+
+For tags prepared under the previous signed-source workflow, use the tagged
+checkout and its original receipts and commands. The complete RRT receipt is
+for releases prepared with the signed Cargo archive policy.
 
 ## Verify a fresh Cargo consumer
 

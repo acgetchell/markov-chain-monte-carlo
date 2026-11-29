@@ -1,18 +1,43 @@
 # Shared maintenance adoption
 
-MCMC pins the published `research-repo-tools==0.3.2` registry distribution.
+MCMC pins the published `research-repo-tools==0.3.3` registry distribution.
 The tooling group and shared notebook extra use the same exact version; `uv.lock`
 records PyPI wheel/sdist hashes. No sibling checkout, editable package, local wheel,
 or private import is needed. This completes the initial local extraction planned in #166
 after #164; hosted CI and the first live release-asset pair remain separate evidence.
+
+## v0.3.3 adoption
+
+The locked environment, isolated release runners, and reusable Dependabot
+workflow use v0.3.3. The isolated resolution cutoff follows the last upload
+recorded in the lockfile at adoption.
+
+`just release-package` delegates both clean Cargo dry runs and archive
+comparison to RRT. The offline Actions check pins the three CodeQL subpaths
+to one reviewed release commit. The active benchmark report uses renderer 4
+with the original samples. The retained v0.5.3 report still verifies with
+renderer 3.
+
+The release handoff follows [CDT #336](https://github.com/acgetchell/causal-triangulations/pull/336).
+RRT stages the signed crate and the accepted benchmark in one receipt, verifies
+the draft batch, publishes the reviewed inventory, and checks the crates.io
+checksum against the immutable crate asset.
+
+RRT runs fresh acquisitions and resumes their checkpoints. MCMC preserves
+the independent preparation and can recover interrupted acquisitions from
+existing owner records. After GitHub publication, MCMC compares the complete
+immutable asset inventory with the reviewed staging receipt before Cargo
+upload. The upstream replacement is tracked in
+[RRT #288](https://github.com/acgetchell/research-repo-tools/issues/288)
+and [RRT #285](https://github.com/acgetchell/research-repo-tools/issues/285).
 
 ## v0.3.2 adoption
 
 The active report uses one shared inventory check. The retired Bash classifier,
 v1 declarations, reports and experiment bytes are preserved in the
 [v0.5.2 checkout](https://github.com/acgetchell/markov-chain-monte-carlo/tree/v0.5.2).
-The release tracker owns the first active report and archive checks after publication.
-See [MCMC #229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+The [v0.5.3 validation record](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+documents the first active report and archive checks after publication.
 
 The locked development environment, isolated release runners, and reusable Dependabot workflow use v0.3.2.
 `just release-preflight COMMIT` checks the prepared source and committed benchmark outputs against the original acquisition before merge.
@@ -140,8 +165,9 @@ job start-to-completion intervals, including setup and cleanup.
 The November 9 main package job spent 22:30 in setup and 0:12 in Cargo package
 verification. The earlier runs used different revisions and cache states are
 unclassified, so these observations do not quantify the effect of splitting the
-jobs or enabling the compilation cache. Record matched cold and warm evidence
-for the adoption revision in [#229](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229).
+jobs or enabling the compilation cache. The
+[matched comparison for the adoption revision](https://github.com/acgetchell/markov-chain-monte-carlo/issues/229#issuecomment-7253342489)
+records the cache state, setup time and validation time for each job.
 
 ### Release flow and Actions consistency (#220, #223, #231)
 

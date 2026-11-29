@@ -77,7 +77,7 @@ release validation.
 | crates.io Trusted Publisher registration | Verified in the authenticated crate settings after #206 merged |
 | Native checks for the final release commit | Pending reviewed release commit |
 | Clean default/all-feature Cargo verification | Required in final main-push CI before tagging |
-| Required baseline attached to draft | Pending release preparation |
+| Reviewed benchmark and signed Cargo archive on the draft | Pending release preparation |
 | Approved deployment and successful upload run | Required for the intended release |
 | Exact registry version and clean downstream resolution | Pending successful publication |
 
@@ -94,26 +94,29 @@ After `just release-publish "$TAG"`, `just release-upload "$TAG"` sends the
 independently retained publication transfer and full reviewed acceptance SHA-256.
 Both the actor and triggering actor must be `acgetchell`.
 
-The installed RRT verifier requires the exact remote tag/checkout, protected-main
-ancestry, synchronized metadata, tag title, generated notes, immutable published
-release, required original asset IDs/hashes and unambiguous successful exact-SHA
-checks. It binds the Step 1 acquisition and final signed main CI evidence.
-The first job freezes that full acceptance in an immutable Actions artifact.
-After environment approval, the upload job requires the same artifact ID/digest
-and current run/attempt, downloads that exact receipt, revalidates it byte for byte,
-and proves registry absence before requesting OIDC credentials.
+The installed RRT verifier requires the exact remote tag and checkout, protected
+main ancestry, synchronized metadata, generated notes, and successful exact-SHA
+checks. MCMC also compares every immutable asset's name, ID, size, digest,
+and upload state against the reviewed staging receipt.
+The first job reproduces the signed Cargo archive and freezes the full acceptance
+in an immutable Actions artifact. After environment approval, the upload job
+requires the same artifact ID, digest, and run attempt. A disposable container
+reproduces the crate and revalidates the frozen acceptance with a read-only
+GitHub token. The pinned upload image then packages the read-only source and
+checks its digest. After proving registry absence, the job requests OIDC
+credentials and passes the short-lived registry token to Cargo in a fresh container.
 
 Publication is serialized across all versions of this crate. Registry lookup errors
 and an existing exact version block upload. If Cargo times out after upload,
 the final verification step still checks the captured release target, generated
 notes and registry visibility. Inspect its results before retrying. See
 [Cargo's documented post-upload polling behavior](https://doc.rust-lang.org/cargo/commands/cargo-publish.html).
-Original main CI owns default/all-feature package builds and the required scientific
-checks. Publication verifies retained evidence and performs only Cargo's clean
-`--locked --no-verify` repackaging/upload; build scripts do not run with the registry
-token. The guarantee is signed source, not byte-identical Cargo archive promotion.
-No publication stage acquires benchmark samples.
+Main CI verifies default and all-feature packages and signs the verified archive's
+manifest. Cargo uploads with `--locked --no-verify` using the tools and source
+that reproduced the signed bytes before approval. The post-upload gate compares
+the crates.io SHA-256 with the immutable GitHub `.crate` asset. The release
+workflow uses the original benchmark samples throughout.
 
-Preserve the external owner, named acceptance, draft receipt, staging journal and
-original asset identities during recovery. See the release guide's
+Preserve the external owner, named acceptance, draft receipt, staging journal,
+and reviewed RRT receipt during recovery. See the release guide's
 [recovery instructions](../RELEASING.md#recovering-a-failed-run).
