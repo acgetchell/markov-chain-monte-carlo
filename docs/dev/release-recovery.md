@@ -169,8 +169,10 @@ Preserve the original producer, handoff, journal and native selection. If any
 are unavailable, stop and reconcile the release with the maintainer.
 
 Dispatch the [recovery workflow](../../.github/workflows/recover-release-draft.yml)
-from protected `main`. Set `JOURNAL_STATE` to `pending` or `captured` according
-to the original journal. The job restores the verified state outside the checkout,
+from protected `main`. Inspect the original ZIP inventory and set `HAS_TARGET`
+to `true` if it contains `target.json`, or `false` if it contains only the producer,
+handoff and journal. A captured journal can precede creation of the target file.
+The job restores the verified state outside the checkout,
 under the original repository/tag concurrency group. RRT rechecks the handoff
 and captures the existing draft ID. The job retains the receipt and target.
 
@@ -178,7 +180,7 @@ and captures the existing draft ID. The job retains the receipt and target.
 gh workflow run recover-release-draft.yml --ref main \
   -f "tag=$TAG" -f "commit=$RELEASE_COMMIT" -f "original_run=$PREPARATION_RUN_ID" \
   -f "state_artifact=$STATE_ARTIFACT_ID" -f "state_sha256=$STATE_SHA256" \
-  -f "state=$JOURNAL_STATE" -f "release_id=$RELEASE_ID"
+  -f "has_target=$HAS_TARGET" -f "release_id=$RELEASE_ID"
 ```
 
 Review the successful first dispatch attempt, its workflow at the executed

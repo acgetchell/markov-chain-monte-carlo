@@ -23,11 +23,10 @@ on:
         description: Independently reviewed original draft-state ZIP SHA-256
         required: true
         type: string
-      state:
-        description: Journal state in the original artifact
+      has_target:
+        description: The reviewed original ZIP contains target.json
         required: true
-        type: choice
-        options: [pending, captured]
+        type: boolean
       release_id:
         description: Existing numeric draft ID verified against provider history
         required: true
@@ -67,7 +66,7 @@ jobs:
           ORIGINAL_RUN: ${{ inputs.original_run }}
           STATE_ARTIFACT: ${{ inputs.state_artifact }}
           STATE_SHA256: ${{ inputs.state_sha256 }}
-          JOURNAL_STATE: ${{ inputs.state }}
+          HAS_TARGET: ${{ toJSON(inputs.has_target) }}
           RELEASE_ID: ${{ inputs.release_id }}
         shell: bash
         run: |
@@ -92,7 +91,7 @@ jobs:
               raise ValueError("original state artifact differs from independent assertions")
           state = Path.cwd() / "draft-state"
           names = ("producer.json", "handoff.json", "draft-receipt.json")
-          if env["JOURNAL_STATE"] == "captured":
+          if env["HAS_TARGET"] == "true":
               names += ("target.json",)
           download_artifact(repository, artifact, state, names, max_bytes=limit)
           producer = parse_release_json((state / "producer.json").read_bytes())["producer"]

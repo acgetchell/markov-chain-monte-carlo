@@ -402,16 +402,17 @@ def test_actual_writer_creates_once_and_retains_exact_draft(draft_handoff: dict[
     assert (target.tag, target.commit, target.release_id, target.expected_title) == (TAG, COMMIT, 42, TAG)
 
 
-@pytest.mark.parametrize("journal", ["pending", "captured"])
+@pytest.mark.parametrize(("journal", "has_target"), [("pending", False), ("captured", False), ("captured", True)])
 def test_recovery_workflow_authenticates_original_state_without_creating_a_second_draft(
-    draft_handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+    draft_handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, has_target: bool
 ) -> None:
     assert draft_handoff["run_writer"]() == 0
     original = tmp_path / "draft-state"
     draft_handoff["current"].update(status="completed", conclusion="failure")
     state = {file.name: file.read_bytes() for file in original.iterdir()}
-    if journal == "pending":
+    if not has_target:
         state.pop("target.json")
+    if journal == "pending":
         state["draft-receipt.json"] = deterministic_json(json.loads(state["draft-receipt.json"]) | {"state": "pending", "release_id": None})
     original_api = release_validation.api
 
@@ -440,7 +441,7 @@ def test_recovery_workflow_authenticates_original_state_without_creating_a_secon
         "STATE_ARTIFACT": "89",
         "STATE_SHA256": "f" * 64,
         "RELEASE_ID": "42",
-        "JOURNAL_STATE": journal,
+        "HAS_TARGET": json.dumps(has_target),
         "GITHUB_RUN_ID": "79",
     }
     for key, value in inputs.items():
