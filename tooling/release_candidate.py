@@ -1007,7 +1007,9 @@ def release_status(root: Path, explicit: str, selection: str, checkpoint: str) -
     print(f"Review selection: {final}")
     context = (explicit, selection) if explicit or selection != "reviewed" else ()
     next_command: tuple[str, ...]
-    if not registered and not (explicit and (owner / "policy.json").is_file()):
+    handoff_files = ("acquisition.sha256", "evidence.json", "policy.json", "preparation.json", "publication.json", "publication.sha256", "run.json")
+    captured = all((owner / name).is_file() for name in handoff_files) if explicit else registered
+    if not captured:
         settings = load_performance_release(root, SETTINGS)
         pending = owner.with_name(owner.name + ".pending")
         if recovery := retained_capture_command(root, owner, settings.payload, settings.manifest):

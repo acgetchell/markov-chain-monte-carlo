@@ -194,7 +194,10 @@ just release-stage-recovered "$RECOVERY_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_SHA256
 
 This command checks the GitHub run and ZIP, matches the captured receipt to
 the original native selection and draft ID, and stages the normal four assets.
-Retry with the same inputs and retained journal. Continue with
+Every staging retry reauthenticates the same unexpired artifact with GitHub.
+If it expires before staging completes, preserve the journal and record the
+interrupted release on the release tracker for maintainer review. Once staging
+completes, continue with
 `just release-benchmarks "$TAG" "$OWNER" "$SELECTION"` and the normal review.
 
 ## Recover staging or publication

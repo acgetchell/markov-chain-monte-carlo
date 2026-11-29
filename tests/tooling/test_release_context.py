@@ -246,6 +246,10 @@ def test_stage_recovery_binds_the_reviewed_dispatch_to_the_original_draft(
             monkeypatch.setattr(candidate, "lookup_release", lambda *_: draft)
             context = (str(fixture["owner"]), "reviewed")
             assert candidate.hosted_release_step(fixture["root"], final, TAG, SHA, context) == ("just", "release-stage-recovered", *recovery, *context)
+            artifact["expired"] = True
+            with pytest.raises(ValueError, match="expired"):
+                candidate.recovered_target(final, TAG, SHA, recovery)
+            assert path.is_file()
             return
         original = (final / "recovery/selection.json").read_bytes()
         artifact.update(digest="sha256:" + "e" * 64)
@@ -496,6 +500,8 @@ def test_status_uses_original_checkpoint_and_raw_evidence_before_registration(
     with pytest.raises(ValueError, match="without a complete matching handoff"):
         candidate.release_status(root, explicit, "reviewed", checkpoint)
     (root / "scratch.evidence").write_bytes(b"original evidence")
+    # Capture can stop after freezing the policy and before writing the publication receipt.
+    (owner / "policy.json").write_bytes(b"original policy")
     candidate.release_status(root, explicit, "reviewed", checkpoint)
     assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-capture", str(owner), "--retained-scratch"]
 
@@ -503,7 +509,7 @@ def test_status_uses_original_checkpoint_and_raw_evidence_before_registration(
     (owner / "evidence.json").write_bytes(b"original evidence")
     candidate.release_status(root, explicit, "reviewed", checkpoint)
     assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-capture", str(owner)]
-    assert sorted(path.name for path in owner.iterdir()) == ["evidence.json", "preparation.json", "run.json"]
+    assert sorted(path.name for path in owner.iterdir()) == ["evidence.json", "policy.json", "preparation.json", "run.json"]
     (owner / "preparation.json").unlink()
     with pytest.raises(ValueError, match="without a complete matching handoff"):
         candidate.release_status(root, explicit, "reviewed", checkpoint)
