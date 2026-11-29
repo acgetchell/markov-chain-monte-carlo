@@ -274,7 +274,8 @@ def test_status_finds_publication_phase_without_repeating_a_write(
         assert workflow == ("publish-crates.yml" if published else "release-benchmarks.yml")
         if not published:
             assert title == f"Verify {tag} benchmark receipt {digest}"
-        return {"verifying": (79, False, False), "review": (79, True, True), "publish": (79, True, True), "approval": (80, False, False)}.get(phase)
+        # A later failed verification cannot invalidate the already reviewed receipt.
+        return {"verifying": (79, False, False), "review": (79, True, True), "publish": (79, True, False), "approval": (80, False, False)}.get(phase)
 
     monkeypatch.setattr(candidate, "workflow_run", run)
     monkeypatch.setattr(candidate, "lookup_release", lambda *_args: release)

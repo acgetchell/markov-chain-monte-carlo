@@ -163,14 +163,36 @@ If the writer fails, preserve its state as a unit (`producer.json`,
 `handoff.json`, `draft-receipt.json`, and `target.json` when captured).
 A pending journal may correspond to an existing draft. Recover it through the
 [shared authenticated recovery procedure](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/PREPARING_DRAFTS.md#retry-and-recovery).
-Work outside the candidate checkout in a reviewed Actions job and keep the
-same repository/tag concurrency group. A reviewed `--recover-release-id`
-records an existing draft without creating a second one. Automatic preparation
-accepts only the original attempt. A rerun or recreated tag cannot replace it.
-If no trustworthy journal or history is available, reconcile provider state
-before authorizing a write.
+Inspect the provider history to identify the numeric ID of the existing draft.
+Preserve the original producer, handoff, journal and native selection. If any
+are unavailable, stop and reconcile the release with the maintainer.
 
-Set `NATIVE_SHA256` to the SHA-256 of the selected `native.json`.
+Dispatch the [recovery workflow](../../.github/workflows/recover-release-draft.yml)
+from protected `main`. Set `JOURNAL_STATE` to `pending` or `captured` according
+to the original journal. The job restores the verified state outside the checkout,
+under the original repository/tag concurrency group. RRT rechecks the handoff
+and captures the existing draft ID. The job retains the receipt and target.
+
+```bash
+gh workflow run recover-release-draft.yml --ref main \
+  -f "tag=$TAG" -f "commit=$RELEASE_COMMIT" -f "original_run=$PREPARATION_RUN_ID" \
+  -f "state_artifact=$STATE_ARTIFACT_ID" -f "state_sha256=$STATE_SHA256" \
+  -f "state=$JOURNAL_STATE" -f "release_id=$RELEASE_ID"
+```
+
+Review the successful first dispatch attempt, its workflow at the executed
+commit, and the upload step's artifact ID and ZIP SHA-256. From the accepted
+release checkout, pass those assertions and the **original** draft ID to staging.
+
+```bash
+just release-stage-recovered "$RECOVERY_RUN_ID" "$ARTIFACT_ID" "$ARTIFACT_SHA256" \
+  "$RELEASE_ID" "$OWNER" "$SELECTION"
+```
+
+This command checks the GitHub run and ZIP, matches the captured receipt to
+the original native selection and draft ID, and stages the normal four assets.
+Retry with the same inputs and retained journal. Continue with
+`just release-benchmarks "$TAG" "$OWNER" "$SELECTION"` and the normal review.
 
 ## Recover staging or publication
 
@@ -185,14 +207,20 @@ another write. Once published, use the same reviewed receipt for registry
 dispatch. If dispatch or upload is uncertain, inspect the matching workflow
 and verify the registry checksum before retrying.
 
-If native evidence needs renewal, rerun **all** jobs in the original main-push
-run. Explicitly review a new selection, for example
-`just release-evidence "$OWNER" renewed-ci`. Before publication, reconcile the
-draft and original asset IDs before staging a different selection. After
-publication, preserve the immutable release and its original reviewed receipt.
-A renewed acceptance must still reproduce the signed crate in that receipt.
-For manual dispatch, supply the original transfer and reviewed digest, plus
-the independently selected acceptance digest.
+Before pushing the tag, native evidence can be renewed by rerunning **all**
+jobs in the original main-push run. Review a new selection with
+`just release-evidence "$OWNER" renewed-ci` and use that selection for tagging.
+Once the tag workflow has frozen its handoff, the draft receipt binds the exact
+original `native.json`. Revalidate that selection for staging and publication.
+If it has expired or a later attempt has superseded it, preserve the tag,
+draft and evidence. Obtain maintainer approval for a fresh version and run the
+release checklist from preparation, including acquisition and native validation.
+
+After GitHub publication the immutable transfer also binds the original
+`acceptance.json`. Dispatch registry upload with the exact original acceptance
+digest, transfer and reviewed digest. If those inputs can no longer pass
+verification, hold registry upload and record the incomplete release on the
+release tracker for maintainer disposition.
 
 ```bash
 gh workflow run publish-crates.yml --ref "$TAG" -f "tag=$TAG" \

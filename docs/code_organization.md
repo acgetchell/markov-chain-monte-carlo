@@ -71,8 +71,9 @@ Update the tree whenever tracked paths or the generated layout change.
 │       ├── osv.yml
 │       ├── prepare-release.yml
 │       ├── publish-crates.yml
-│       ├── rust-clippy.yml
+│       ├── recover-release-draft.yml
 │       ├── release-benchmarks.yml
+│       ├── rust-clippy.yml
 │       ├── semgrep-sarif.yml
 │       └── zizmor.yml
 ├── .gitignore

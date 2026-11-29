@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import sys
@@ -169,6 +170,7 @@ def test_benchmark_recipe_forwards_one_tag_and_independent_transfer(tmp_path: Pa
     )
     script = tmp_path / "dispatch.sh"
     script.write_text(
+        'sha256sum() { echo "fixture host has no GNU coreutils" >&2; return 127; }\n'
         f'gh() {{ {shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(provider.as_posix())} "$@"; }}\n'
         'just() { [[ "$#" == 6 && "$1 $2 $3" == "--quiet _release-candidate record" '
         '&& -z "$4" && "$5 $6" == "--selection reviewed" ]] || return 90; '
@@ -393,6 +395,61 @@ def test_actual_writer_creates_once_and_retains_exact_draft(draft_handoff: dict[
     assert {path.name for path in (tmp_path / "draft-state").iterdir()} == {"producer.json", "handoff.json", "draft-receipt.json", "target.json"}
     target = release_assets.parse_release_target((tmp_path / "draft-state/target.json").read_bytes())
     assert (target.tag, target.commit, target.release_id, target.expected_title) == (TAG, COMMIT, 42, TAG)
+
+
+@pytest.mark.parametrize("journal", ["pending", "captured"])
+def test_recovery_workflow_authenticates_original_state_without_creating_a_second_draft(
+    draft_handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    assert draft_handoff["run_writer"]() == 0
+    original = tmp_path / "draft-state"
+    draft_handoff["current"].update(status="completed", conclusion="failure")
+    state = {file.name: file.read_bytes() for file in original.iterdir()}
+    if journal == "pending":
+        state.pop("target.json")
+        state["draft-receipt.json"] = deterministic_json(json.loads(state["draft-receipt.json"]) | {"state": "pending", "release_id": None})
+    original_api = release_validation.api
+
+    def api(endpoint: str, *, repository: str) -> Any:
+        if endpoint == "actions/runs/79":
+            return {"id": 79, "run_attempt": 1, "repository": {"full_name": REPOSITORY}}
+        if endpoint == "actions/artifacts/89":
+            return draft_handoff["artifact"] | {"id": 89, "name": "draft-state-77-1", "digest": "sha256:" + "f" * 64}
+        return original_api(endpoint, repository=repository)
+
+    def download(repository: str, artifact: dict[str, Any], destination: Path, names: tuple[str, ...], **_bounds: int) -> None:
+        assert (repository, artifact["id"], set(names)) == (REPOSITORY, 89, set(state))
+        destination.mkdir()
+        for name in names:
+            (destination / name).write_bytes(state[name])
+
+    monkeypatch.setattr(release_validation, "api", api)
+    monkeypatch.setattr(release_validation, "download_artifact", download)
+    recovered = tmp_path / "recovery job"
+    recovered.mkdir()
+    monkeypatch.chdir(recovered)
+    inputs = {
+        "TAG": TAG,
+        "COMMIT": COMMIT,
+        "ORIGINAL_RUN": "77",
+        "STATE_ARTIFACT": "89",
+        "STATE_SHA256": "f" * 64,
+        "RELEASE_ID": "42",
+        "JOURNAL_STATE": journal,
+        "GITHUB_RUN_ID": "79",
+    }
+    for key, value in inputs.items():
+        monkeypatch.setenv(key, value)
+    workflow = yaml.safe_load((ROOT / ".github/workflows/recover-release-draft.yml").read_bytes())
+    script = next(step["run"] for step in workflow["jobs"]["recover"]["steps"] if "run" in step)
+    # Capture the Python program actually supplied to the isolated interpreter.
+    source = run_command("bash", ["-euc", "uv() { cat; }\n" + script], cwd=recovered).stdout
+    program = recovered / "workflow.py"
+    program.write_text(source, encoding="utf-8", newline="\n")
+    runpy.run_path(str(program))
+    assert len(draft_handoff["posts"]) == 1
+    for name in ("draft-receipt.json", "target.json"):
+        assert (recovered / "draft-state" / name).read_bytes() == (original / name).read_bytes()
 
 
 @pytest.mark.parametrize(

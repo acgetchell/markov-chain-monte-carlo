@@ -36,14 +36,13 @@ from research_repo_tools.config import load as load_config
 from research_repo_tools.dependency_provenance import check_release_dependencies
 from research_repo_tools.evidence import deterministic_json
 from research_repo_tools.files import replace_many
-from research_repo_tools.measurement import resolve_revision
+from research_repo_tools.measurement import load_measurement, resolve_revision
 from research_repo_tools.performance_acquisition import measure_and_retain
 from research_repo_tools.performance_progress import ProgressReporter
 from research_repo_tools.performance_release import (
     load_performance_release,
     load_preparation,
     load_readme_plan,
-    measure_release,
     parse_preparation,
     serialize_preparation,
 )
@@ -58,11 +57,14 @@ from research_repo_tools.release_assets import (
     revalidate_release_target,
     serialize_release_target,
 )
+from research_repo_tools.release_drafts import RECEIPT_SCHEMA
 from research_repo_tools.release_interfaces import load_evidence_policy
 from research_repo_tools.release_metadata import read_package_info
 from research_repo_tools.release_publishing import ReviewedRelease, check_reviewed_release
 from research_repo_tools.release_staging import receive_release_assets, stage_release_assets
-from research_repo_tools.release_validation import api, parse_release_json, redact_release_diagnostic
+from research_repo_tools.release_validation import api, artifact_identity, download_artifact, parse_release_json, redact_release_diagnostic
+from research_repo_tools.report_inventory import report_configuration
+from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -230,11 +232,14 @@ def _capture_preparation(root: Path, settings: PerformanceRelease, owner: Path) 
 def capture(root: Path, owner: Path, *, retained_scratch: bool = False) -> dict[str, str]:
     """Finish the trusted owner's receipt from its already retained original bytes."""
     settings = load_performance_release(root, SETTINGS)
-    _capture_preparation(root, settings, owner)
+    preparation = _capture_preparation(root, settings, owner)
     if not retained_scratch:
         freeze(root, {settings.payload: (owner / "run.json").read_bytes(), settings.manifest: (owner / "evidence.json").read_bytes()})
     # RRT validates both scratch files before freezing them together with the receipt.
     _plan, acquisition, publication = capture_candidate_handoff(root, settings, owner)
+    if preparation_record(owner).read_bytes() != serialize_preparation(preparation):
+        message = "captured preparation differs from the original acquisition"
+        raise ValueError(message)
     return {"owner_directory": str(owner), "acquisition_sha256": acquisition, "publication_sha256": publication}
 
 
@@ -288,7 +293,7 @@ def acquisition_preparation(root: Path, settings: PerformanceRelease, owner: Pat
 
 
 def acquire(root: Path, owner: Path, checkpoint: str, *, resume: bool, progress: ProgressReporter) -> dict[str, str]:
-    """Use RRT's owner handoff and preserve the original preparation across interruptions."""
+    """Measure the reserved preparation and register RRT's complete handoff before promotion."""
     settings = load_performance_release(root, SETTINGS)
     if (selection_directory(root) / "owner.json").exists() and selected_owner(root) != owner.resolve():
         message = "this checkout/tag already selects a different original owner; use that record or explicitly reconcile the release before acquisition"
@@ -296,44 +301,55 @@ def acquire(root: Path, owner: Path, checkpoint: str, *, resume: bool, progress:
     if recovery := retained_capture_command(root, owner, settings.payload, settings.manifest):
         message = f"raw acquisition already retained; use {shlex.join(recovery)}"
         raise ValueError(message)
-    if resume and (owner / "preparation.json").is_file() and preparation_record(owner).parent == owner:
-        resume_existing_owner(root, settings, owner, checkpoint, progress)
-    else:
-        with acquisition_preparation(root, settings, owner, checkpoint, resume=resume) as preparation:
-            measure_release(root, settings, owner=owner, checkpoint=checkpoint, resume=resume, progress=progress, allow_git_mutations=True)
-        if preparation_record(owner).read_bytes() != serialize_preparation(preparation):
-            message = "captured preparation differs from the original acquisition"
+    with acquisition_preparation(root, settings, owner, checkpoint, resume=resume) as preparation:
+        check_release_dependencies(root)
+        measurement = load_measurement(root, settings.measurement)
+        _, report = report_configuration(root, settings.report)
+        if (
+            not isinstance(measurement, SuiteMeasurementPlan)
+            or (measurement.schedule is None and measurement.benchmark_series is None)
+            or type(report["schema"]) is not int
+            or report["schema"] != 2
+        ):
+            message = "candidate capture requires a scheduled suite or a declared series baseline and a schema-2 complete-run report"
             raise ValueError(message)
-        remember_owner(root, owner)
-    return {
-        "owner_directory": str(owner),
-        "acquisition_sha256": (owner / "acquisition.sha256").read_text(encoding="ascii").strip(),
-        "publication_sha256": (owner / "publication.sha256").read_text(encoding="ascii").strip(),
-    }
+        for suite in measurement.suites:
+            context = dict(suite.measurement.measurement.context)
+            if (context.get("repository"), context.get("acquisition-owner")) != (settings.repository, "local"):
+                message = "candidate suite must declare its repository and local acquisition owner"
+                raise ValueError(message)
+        original = serialize_preparation(preparation)
 
+        def verify_preparation() -> None:
+            preparation.verify(root)
+            if (root / settings.preparation).read_bytes() != original:
+                message = "independent preparation changed since acquisition"
+                raise ValueError(message)
 
-def resume_existing_owner(root: Path, settings: PerformanceRelease, owner: Path, checkpoint: str, progress: ProgressReporter) -> None:
-    """Finish a checkpoint whose external owner already held the original preparation."""
-    check_release_dependencies(root)
-    preparation = _capture_preparation(root, settings, owner)
-    measure_and_retain(
-        root,
-        settings.measurement,
-        preparation.pair,
-        payload=settings.payload,
-        manifest=settings.manifest,
-        working_tree=preparation.working_tree,
-        allow_git_mutations=True,
-        verify=partial(preparation.verify, root),
-        checkpoint=checkpoint,
-        resume=True,
-        progress=progress,
-        read_release=partial(api, repository=settings.repository) if isinstance(preparation.pair, (SeriesBaseline, SeriesPair)) else None,
-    )
-    with progress.stage("publication"):
-        plan, _, _ = capture_candidate_handoff(root, settings, owner)
-        remember_owner(root, owner)
-        publish_publication(plan)
+        verify_preparation()
+        measure_and_retain(
+            root,
+            settings.measurement,
+            preparation.pair,
+            payload=settings.payload,
+            manifest=settings.manifest,
+            working_tree=preparation.working_tree,
+            allow_git_mutations=True,
+            verify=verify_preparation,
+            checkpoint=checkpoint,
+            resume=resume,
+            progress=progress,
+            read_release=partial(api, repository=settings.repository) if isinstance(preparation.pair, (SeriesBaseline, SeriesPair)) else None,
+        )
+        with progress.stage("publication"):
+            verify_preparation()
+            plan, acquisition, publication = capture_candidate_handoff(root, settings, owner)
+            if preparation_record(owner).read_bytes() != original:
+                message = "captured preparation differs from the original acquisition"
+                raise ValueError(message)
+            remember_owner(root, owner)
+            publish_publication(plan)
+    return {"owner_directory": str(owner), "acquisition_sha256": acquisition, "publication_sha256": publication}
 
 
 def final_directory(owner: Path, commit: str, selection: str) -> Path:
@@ -561,7 +577,64 @@ def preparation_target(root: Path, owner: Path, selection: str, *, commit: str |
     return output / "target.json"
 
 
-def stage(root: Path, owner: Path, selection: str, run_id: str = "") -> Path:
+def recovered_target(final: Path, tag: str, commit: str, recovery: tuple[str, str, str, str]) -> Path:
+    """Authenticate the maintainer-selected recovery artifact against the original draft and native selection."""
+    run_id, artifact_id, digest, release_id = recovery
+    if any(re.fullmatch(r"[1-9][0-9]*", value) is None for value in (run_id, artifact_id, release_id)):
+        message = "recovery requires positive run, artifact, and release IDs"
+        raise ValueError(message)
+    transfer_digest(digest)
+    run = api(f"actions/runs/{run_id}", repository=REPOSITORY)
+    if (
+        run["id"] != int(run_id)
+        or run["repository"]["full_name"] != REPOSITORY
+        or run["head_repository"]["full_name"] != REPOSITORY
+        or (run["actor"]["login"], run["triggering_actor"]["login"]) != ("acgetchell", "acgetchell")
+        or (run["event"], run["head_branch"]) != ("workflow_dispatch", "main")
+        or run["path"] not in {".github/workflows/recover-release-draft.yml" + suffix for suffix in ("", "@main", "@refs/heads/main")}
+        or (run["status"], run["conclusion"], run["run_attempt"]) != ("completed", "success", 1)
+    ):
+        message = "expected a successful original draft recovery dispatch from main"
+        raise ValueError(message)
+    artifact = artifact_identity(api(f"actions/artifacts/{artifact_id}", repository=REPOSITORY), run, f"recovered-draft-{run_id}-1", max_bytes=1024 * 1024)
+    if artifact["id"] != int(artifact_id) or artifact["digest"] != f"sha256:{digest}":
+        message = "recovery artifact differs from the independently reviewed ID or digest"
+        raise ValueError(message)
+    with tempfile.TemporaryDirectory(prefix="mcmc-draft-recovery-") as temporary:
+        source = Path(temporary) / "receipt"
+        download_artifact(REPOSITORY, artifact, source, ("draft-receipt.json", "target.json"), max_bytes=1024 * 1024)
+        receipt_bytes = (source / "draft-receipt.json").read_bytes()
+        target_bytes = (source / "target.json").read_bytes()
+    target = parse_release_target(target_bytes)
+    receipt = parse_release_json(receipt_bytes)
+    if (target.repository, target.tag, target.commit, target.expected_title, target.release_id) != (REPOSITORY, tag, commit, tag, int(release_id)):
+        message = "recovered target differs from the independently reviewed draft"
+        raise ValueError(message)
+    if not isinstance(receipt, dict) or deterministic_json(receipt) != deterministic_json(
+        {
+            "schema": RECEIPT_SCHEMA,
+            "repository": REPOSITORY,
+            "tag": tag,
+            "commit": commit,
+            "title": tag,
+            "state": "captured",
+            "release_id": target.release_id,
+            "notes_sha256": transfer_digest(receipt.get("notes_sha256")),
+            "selection_sha256": hashlib.sha256((final / "native.json").read_bytes()).hexdigest(),
+        }
+    ):
+        message = "recovered receipt differs from the captured target or original native selection"
+        raise ValueError(message)
+    directory = final / "recovery"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    freeze(
+        directory,
+        {"selection.json": deterministic_json({"run": int(run_id), "artifact": artifact}), "draft-receipt.json": receipt_bytes, "target.json": target_bytes},
+    )
+    return directory / "target.json"
+
+
+def stage(root: Path, owner: Path, selection: str, run_id: str = "", *, recovery: tuple[str, str, str, str] | None = None) -> Path:
     """Stage every release asset, including the canonical archive, in one RRT batch."""
     for name in ("acquisition.sha256", "publication.sha256"):
         transfer_digest((owner / name).read_text(encoding="ascii").strip())
@@ -569,7 +642,11 @@ def stage(root: Path, owner: Path, selection: str, run_id: str = "") -> Path:
     accepted = verify_existing(root, owner, selection, commit=commit)
     final = final_directory(owner, commit, selection)
     policy = parse_candidate_policy((final / "policy.json").read_bytes())
-    target = parse_release_target(preparation_target(root, owner, selection, commit=commit, run_id=run_id).read_bytes())
+    if recovery is None:
+        target_path = preparation_target(root, owner, selection, commit=commit, run_id=run_id)
+    else:
+        target_path = recovered_target(final, policy.tag, commit, recovery)
+    target = parse_release_target(target_path.read_bytes())
     if (target.repository, target.tag, target.commit, target.expected_title) != (REPOSITORY, policy.tag, commit, policy.tag):
         message = "staging target differs from the accepted candidate"
         raise ValueError(message)
@@ -761,9 +838,11 @@ def draft_release_step(root: Path, final: Path, release: GitHubRelease, commit: 
         message = "staged transfer differs from the observed GitHub draft"
         raise ValueError(message)
     transfer.check_inventory(release)
+    if reviewed:
+        return ("just", "release-publish", tag, *context)
     attachment = benchmark_run(root, tag, commit, digest)
     if attachment is not None and attachment[2]:
-        return ("just", "release-publish" if reviewed else "release-review", tag, *context)
+        return ("just", "release-review", tag, *context)
     if attachment is None:
         return ("just", "release-benchmarks", tag, *context)
     run, completed, _success = attachment
@@ -795,7 +874,8 @@ def hosted_release_step(root: Path, final: Path, tag: str, commit: str, context:
     if preparation is None:
         return ("gh", "run", "list", "--repo", REPOSITORY, "--workflow", "prepare-release.yml", "--event", "push", "--branch", tag, "--commit", commit)
     run, completed, success = preparation
-    if not success:
+    recovered = completed and (final / "recovery/target.json").is_file() and (final / "transfer.json").is_file()
+    if not success and not recovered:
         return ("gh", "run", "view" if completed else "watch", str(run), "--repo", REPOSITORY)
     release = lookup_release(root, REPOSITORY, tag)
     print(f"GitHub release {release.identifier}: {'draft' if release.draft else 'published'}")
@@ -1119,7 +1199,9 @@ def argument_parser() -> argparse.ArgumentParser:
         else:
             command.add_argument("--selection", default="reviewed", help="immutable review record; choose a new name to review a different native CI attempt")
             if name == "stage":
-                command.add_argument("--run-id", default="", help="retrieve the authenticated receipt from this original preparation run")
+                source = command.add_mutually_exclusive_group()
+                source.add_argument("--run-id", default="", help="retrieve the authenticated receipt from this original preparation run")
+                source.add_argument("--recovery", nargs=4, metavar=("RUN", "ARTIFACT", "SHA256", "RELEASE"), help="stage from a reviewed recovery dispatch")
             if name == "status":
                 command.add_argument("--checkpoint", required=True, help="original checkout-relative benchmark checkpoint")
     receiver = commands.add_parser("receive", description="Verify the dispatched staging receipt and retain the resulting acceptance.")
@@ -1153,7 +1235,7 @@ def run_owner_operation(root: Path, options: argparse.Namespace) -> None:
     elif options.operation == "archive":
         print(archive(owner, resolve_revision(root, "HEAD"), options.selection))
     elif options.operation == "stage":
-        print(stage(root, owner, options.selection, options.run_id))
+        print(stage(root, owner, options.selection, options.run_id, recovery=options.recovery))
     elif options.operation == "review":
         print(review(root, owner, options.selection))
     elif options.operation == "record":

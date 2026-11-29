@@ -486,8 +486,8 @@ release-benchmarks tag owner="" selection="reviewed": _ensure-jq
     transfer="${CANDIDATE_TRANSFER_FILE-$(just --quiet _release-candidate record {{ quote(owner) }} --selection {{ quote(selection) }})}"
     [[ -f "$transfer" && -r "$transfer" ]] || { echo "The selected transfer must be a readable file." >&2; exit 2; }
     jq -e --arg tag "$tag" '.schema == "research-repo-tools/release-asset-batch/v1" and .state == "complete" and .target.repository == "acgetchell/markov-chain-monte-carlo" and .target.tag == $tag and .target.expected_title == $tag' -- "$transfer" >/dev/null
-    digest=$(sha256sum < "$transfer")
-    gh workflow run release-benchmarks.yml --repo acgetchell/markov-chain-monte-carlo --ref "$tag" -f "tag=$tag" -F "candidate=@$transfer" -f "digest=${digest%% *}"
+    digest=$(uv run --locked --no-sync --project {{ quote(justfile_directory()) }} python -I -c 'import hashlib, sys; print(hashlib.file_digest(sys.stdin.buffer, "sha256").hexdigest())' < "$transfer")
+    gh workflow run release-benchmarks.yml --repo acgetchell/markov-chain-monte-carlo --ref "$tag" -f "tag=$tag" -F "candidate=@$transfer" -f "digest=$digest"
 
 # Bind the original acquisition to clean HEAD and signed native/package evidence.
 [group('release')]
@@ -529,6 +529,10 @@ release-assets +args:
 # Stage the signed Cargo archive and the accepted benchmark evidence in one batch.
 [group('release')]
 release-stage owner="" run_id="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--run-id" run_id)
+
+# Stage the same captured draft from an independently reviewed recovery artifact.
+[group('release')]
+release-stage-recovered run_id artifact_id artifact_sha256 release_id owner="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--recovery" run_id artifact_id artifact_sha256 release_id)
 
 # Review the complete RRT staging receipt before GitHub publication.
 [group('release')]

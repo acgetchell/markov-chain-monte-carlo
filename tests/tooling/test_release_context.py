@@ -207,6 +207,52 @@ def receipt_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
     return {"root": root, "owner": owner, "run": run, "artifact": artifact, "jobs": jobs, "calls": calls, "responses": responses, "native": native}
 
 
+@pytest.mark.parametrize("failure", ["none", "source", "rerun", "digest", "release", "native", "changed artifact"])
+def test_stage_recovery_binds_the_reviewed_dispatch_to_the_original_draft(
+    receipt_provider: dict[str, Any], monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    fixture = receipt_provider
+    final = fixture["native"].parent
+    run, artifact = fixture["run"], fixture["artifact"]
+    run.update(
+        event="workflow_dispatch",
+        head_branch="main",
+        path=".github/workflows/recover-release-draft.yml",
+        actor={"login": "acgetchell"},
+        triggering_actor={"login": "acgetchell"},
+    )
+    artifact.update(name="recovered-draft-77-1")
+    artifact["workflow_run"]["head_branch"] = "main"
+    monkeypatch.setattr(candidate, "api", release_interfaces.api)
+    monkeypatch.setattr(candidate, "download_artifact", release_receipts.download_artifact)
+    recovery = ("77", "88", "d" * 64, "42")
+    if failure == "source":
+        run.update(path=".github/workflows/unrelated.yml")
+    elif failure == "rerun":
+        run.update(run_attempt=2)
+    elif failure == "digest":
+        artifact.update(digest="sha256:" + "e" * 64)
+    elif failure == "release":
+        recovery = (*recovery[:3], "43")
+    elif failure == "native":
+        fixture["native"].write_bytes(b"renewed selection")
+    if failure in {"none", "changed artifact"}:
+        path = candidate.recovered_target(final, TAG, SHA, recovery)
+        assert path.read_bytes() == serialize_release_target(ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG))
+        assert candidate.recovered_target(final, TAG, SHA, recovery) == path
+        if failure == "none":
+            return
+        original = (final / "recovery/selection.json").read_bytes()
+        artifact.update(digest="sha256:" + "e" * 64)
+        with pytest.raises(ValueError, match="immutable output differs"):
+            candidate.recovered_target(final, TAG, SHA, ("77", "88", "e" * 64, "42"))
+        assert (final / "recovery/selection.json").read_bytes() == original
+        return
+    with pytest.raises(ValueError, match=r"draft recovery dispatch|recovery artifact|recovered (target|receipt)"):
+        candidate.recovered_target(final, TAG, SHA, recovery)
+    assert not (final / "recovery").exists()
+
+
 def test_automatic_receipt_retrieval_reuses_original_frozen_identity(receipt_provider: dict[str, Any]) -> None:
     fixture = receipt_provider
     target = candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed")
@@ -608,7 +654,7 @@ def test_conflicting_owner_selection_stops_before_acquisition(owner_record: tupl
     candidate.remember_owner(root, owner)
     other = owner.parent / "new acquisition"
     monkeypatch.setattr(candidate, "load_performance_release", lambda *_args: None)
-    monkeypatch.setattr(candidate, "measure_release", lambda *_args, **_kwargs: pytest.fail("a known owner conflict must not start acquisition"))
+    monkeypatch.setattr(candidate, "measure_and_retain", lambda *_args, **_kwargs: pytest.fail("a known owner conflict must not start acquisition"))
     with pytest.raises(ValueError, match="already selects a different original owner"):
         candidate.acquire(root, other, "target/new-checkpoint", resume=False, progress=candidate.ProgressReporter(mode="none"))
     assert not other.exists()

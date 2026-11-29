@@ -178,9 +178,6 @@ def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: 
     if legacy:
         # Older runs saved the same original preparation directly in the owner.
         reservation.parent.rename(owner)
-        monkeypatch.setattr(candidate, "measure_release", lambda *_args, **_kwargs: pytest.fail("legacy owner cannot start fresh"))
-    else:
-        monkeypatch.setattr(candidate, "measure_and_retain", lambda *_args, **_kwargs: pytest.fail("new checkpoints use RRT's owner handoff"))
     (root / settings.preparation).unlink()
     candidate.acquire(root, owner, "target/checkpoint", resume=True, progress=ProgressReporter(mode="none"))
     assert sum("--save-baseline=retained" in command for command in calls) == 5
@@ -205,7 +202,6 @@ def forbid_acquisition(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(common_measurement, "run_command_live", forbidden)
     monkeypatch.setattr(criterion_inventory, "run_command", forbidden)
     monkeypatch.setattr(candidate, "measure_and_retain", forbidden)
-    monkeypatch.setattr(candidate, "measure_release", forbidden)
     monkeypatch.setattr(measurement, "measure_pair", forbidden)
 
 
@@ -438,6 +434,45 @@ def test_capture_after_shared_measurement_recovers_reserved_preparation_and_scra
     assert {p.name: p.read_bytes() for p in owner.iterdir()} == {p.name: p.read_bytes() for p in completed.iterdir()}
 
 
+@pytest.mark.parametrize("failure", ["replaced preparation", "registration failed"])
+def test_failed_acquisition_keeps_the_report_unpublished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
+    configure_git(tmp_path, monkeypatch)
+    root = fixture_checkout(tmp_path)
+    git(root, "tag", "v0.5.3", "v0.5.2")
+    calls = install_synthetic_criterion(root, monkeypatch)
+    monkeypatch.setattr(performance_release, "published_releases", lambda *_args, **_kwargs: (PublishedRelease("v0.5.2", datetime(2026, 10, 1, tzinfo=UTC)),))
+    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
+    performance_release.prepare_performance(root, settings)
+    scratch = root / settings.preparation
+    original = scratch.read_bytes()
+    owner = tmp_path / "independent owner"
+
+    def change_preparation(*_args: object, **_kwargs: object) -> None:
+        replacement = json.loads(original)
+        replacement["baseline"]["release"] = "v0.5.3"
+        scratch.write_bytes(deterministic_json(replacement))
+        assert performance_release.load_preparation(root, settings).identities["baseline"][0] == "v0.5.3"
+
+    def fail_registration(*_args: object) -> None:
+        message = "registration failed"
+        raise PermissionError(message)
+
+    if failure == "replaced preparation":
+        monkeypatch.setattr(dependency_provenance, "check_release_dependencies", change_preparation)
+        monkeypatch.setattr(candidate, "check_release_dependencies", change_preparation)
+    else:
+        monkeypatch.setattr(candidate, "remember_owner", fail_registration)
+    with pytest.raises((ValueError, PermissionError), match=r"preparation|registration failed"):
+        candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+    assert not (root / "docs/performance/current.md").exists()
+    assert not (root / "docs/performance/runs/index.json").exists()
+    if failure == "registration failed":
+        assert (owner / "preparation.json").read_bytes() == original
+        assert (owner / "run.json").read_bytes() == (root / settings.payload).read_bytes()
+    else:
+        assert all("--save-baseline=retained" not in command for command in calls)
+
+
 def test_fresh_acquisition_can_retry_after_dependency_preflight_fails(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
     root, completed = acquired
     owner = completed.with_name("new owner")
@@ -454,8 +489,7 @@ def test_fresh_acquisition_can_retry_after_dependency_preflight_fails(acquired: 
         message = "missing dependency evidence"
         raise ValueError(message)
 
-    monkeypatch.setattr(dependency_provenance, "check_release_dependencies", fail_preflight)
-    monkeypatch.setattr(candidate, "measure_release", performance_release.measure_release)
+    monkeypatch.setattr(candidate, "check_release_dependencies", fail_preflight)
     for _ in range(2):
         with pytest.raises(ValueError, match="missing dependency evidence"):
             candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
