@@ -404,7 +404,7 @@ def test_actual_writer_creates_once_and_retains_exact_draft(draft_handoff: dict[
 
 @pytest.mark.parametrize(("journal", "has_target"), [("pending", False), ("captured", False), ("captured", True)])
 def test_recovery_workflow_authenticates_original_state_without_creating_a_second_draft(
-    draft_handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, has_target: bool
+    draft_handoff: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, *, has_target: bool
 ) -> None:
     assert draft_handoff["run_writer"]() == 0
     original = tmp_path / "draft-state"
