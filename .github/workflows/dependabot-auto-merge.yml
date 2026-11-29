@@ -22,7 +22,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@42364aa0c03d6a0e6af5c26fb03ba9f173a709e8 # v0.3.2
+    uses: acgetchell/research-repo-tools/.github/workflows/dependabot-approve.yml@a3819a71c482daa9b75c1abd00f97f840e2e8629 # v0.3.3
     with:
       repository: acgetchell/markov-chain-monte-carlo
       policy: >-

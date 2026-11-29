@@ -93,7 +93,7 @@ Windows needs Git for Windows' `bin` directory, containing `bash.exe` and `sh.ex
 
 ### Declarations and installation
 
-The published `research-repo-tools==0.3.2` package owns setup and checked execution. It installs the declared Python, Rust 1.100.0 components/targets, and Cargo
+The published `research-repo-tools==0.3.3` package owns setup and checked execution. It installs the declared Python, Rust 1.100.0 components/targets, and Cargo
 tools in isolated managed locations. It supplies Just through its pinned `rust-just` dependency, installs a persistent user command with uv, and configures
 shell PATH. Open a new terminal if setup reports a PATH change.
 
@@ -563,8 +563,8 @@ The full release procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md). Hi
    `just publish-check`, and `just review origin/main` on the clean preparation commit.
 5. Push the reviewed branch and open the release PR. After merge, sync `main` and verify the trusted CI run for the exact release commit.
    Run `just release-evidence` before `just tag "$TAG"`. Inspect the annotated tag and push it.
-6. Inspect the automatically prepared stable draft, run `just release-stage`, then `just release-benchmarks "$TAG"` to attach the accepted Step 1 archive
-   without measuring again. Review the draft and run `just release-publish "$TAG"` in a human GitHub CLI session. Run `just release-upload "$TAG"` with that
+6. Run `just release-stage` to attach the four reviewed files to the prepared draft, then `just release-benchmarks "$TAG"` to verify the original acquisition.
+   Inspect the draft, freeze the receipt with `just release-review "$TAG"`, and run `just release-publish "$TAG"`. Run `just release-upload "$TAG"` with that
    reviewed acceptance, then approve the crates.io deployment. Run `just release-verify "$TAG"` and complete the guide's downstream/Zenodo checks before
    deleting the release branch.
 

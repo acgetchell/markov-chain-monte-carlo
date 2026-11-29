@@ -1,10 +1,35 @@
 # Shared maintenance adoption
 
-MCMC pins the published `research-repo-tools==0.3.2` registry distribution.
+MCMC pins the published `research-repo-tools==0.3.3` registry distribution.
 The tooling group and shared notebook extra use the same exact version; `uv.lock`
 records PyPI wheel/sdist hashes. No sibling checkout, editable package, local wheel,
 or private import is needed. This completes the initial local extraction planned in #166
 after #164; hosted CI and the first live release-asset pair remain separate evidence.
+
+## v0.3.3 adoption
+
+The locked environment, isolated release runners, and reusable Dependabot
+workflow use v0.3.3. The isolated resolution cutoff follows the last upload
+recorded in the lockfile at adoption.
+
+`just release-package` delegates both clean Cargo dry runs and archive
+comparison to RRT. The offline Actions check pins the three CodeQL subpaths
+to one reviewed release commit. The active benchmark report uses renderer 4
+with the original samples. The retained v0.5.3 report still verifies with
+renderer 3.
+
+The release handoff follows [CDT #336](https://github.com/acgetchell/causal-triangulations/pull/336).
+RRT stages the signed crate and the accepted benchmark in one receipt, verifies
+the draft batch, publishes the reviewed inventory, and checks the crates.io
+checksum against the immutable crate asset.
+
+RRT runs fresh acquisitions and resumes their checkpoints. MCMC preserves
+the independent preparation and can recover interrupted acquisitions from
+existing owner records. After GitHub publication, MCMC compares the complete
+immutable asset inventory with the reviewed staging receipt before Cargo
+upload. The upstream replacement is tracked in
+[RRT #288](https://github.com/acgetchell/research-repo-tools/issues/288)
+and [RRT #285](https://github.com/acgetchell/research-repo-tools/issues/285).
 
 ## v0.3.2 adoption
 

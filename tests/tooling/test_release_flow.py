@@ -22,7 +22,7 @@ from research_repo_tools.process import run_command
 from tests.tooling.support_evidence import COMMIT, POLICY, REPOSITORY, TOOLING_VERSION, EvidenceProvider, install_clean_checkout
 
 TOOLING_REQUIREMENT = f"research-repo-tools=={TOOLING_VERSION}"
-TOOLING_CUTOFF = "2026-11-23T18:46:36Z"
+TOOLING_CUTOFF = "2026-11-27T20:53:45Z"
 
 ROOT = Path(__file__).resolve().parents[2]
 TAG = "v0.5.42"
@@ -150,7 +150,11 @@ def test_draft_verification_handoff_uses_the_installed_cli_path_contract(tmp_pat
 @pytest.mark.parametrize("outcome", ["success", "automatic", "dispatch-failure", "missing", "wrong-tag", "malformed"])
 def test_benchmark_recipe_forwards_one_tag_and_independent_transfer(tmp_path: Path, outcome: str) -> None:
     transfer = tmp_path / "owner's transfer $literal.json"
-    data = {"schema": 1, "target": {"repository": REPOSITORY, "tag": TAG, "expected_title": TAG}}
+    data = {
+        "schema": "research-repo-tools/release-asset-batch/v1",
+        "state": "complete",
+        "target": {"repository": REPOSITORY, "tag": TAG, "expected_title": TAG},
+    }
     if outcome == "wrong-tag":
         data["target"]["tag"] = "v9.9.9"
     transfer.write_text("invalid" if outcome == "malformed" else json.dumps(data), encoding="utf-8", newline="\n")
@@ -166,8 +170,8 @@ def test_benchmark_recipe_forwards_one_tag_and_independent_transfer(tmp_path: Pa
     script = tmp_path / "dispatch.sh"
     script.write_text(
         f'gh() {{ {shlex.quote(Path(sys.executable).as_posix())} {shlex.quote(provider.as_posix())} "$@"; }}\n'
-        'just() { [[ "$#" == 7 && "$1 $2 $3 $4" == "--quiet _release-candidate record transfer" '
-        '&& -z "$5" && "$6 $7" == "--selection reviewed" ]] || return 90; '
+        'just() { [[ "$#" == 6 && "$1 $2 $3" == "--quiet _release-candidate record" '
+        '&& -z "$4" && "$5 $6" == "--selection reviewed" ]] || return 90; '
         '[[ "$FIXTURE_AUTOMATIC" == true ]] || { echo "no original Step 1 owner selection" >&2; return 2; }; printf "%s\\n" "$FIXTURE_TRANSFER"; }\n'
         + dry_run(ROOT, "release-benchmarks", [TAG]).stderr,
         encoding="utf-8",
@@ -193,6 +197,8 @@ def test_benchmark_recipe_forwards_one_tag_and_independent_transfer(tmp_path: Pa
             f"tag={TAG}",
             "-F",
             f"candidate=@{transfer.as_posix()}",
+            "-f",
+            f"digest={hashlib.sha256(transfer.read_bytes()).hexdigest()}",
         ]
     else:
         assert result.returncode != 0
@@ -209,7 +215,7 @@ def test_benchmark_dispatch_requires_an_argument() -> None:
 
 def test_benchmark_dispatch_uses_the_explicit_owner_and_selection() -> None:
     command = dry_run(ROOT, "release-benchmarks", [TAG, "owner path", "renewed-ci"]).stderr
-    assert "_release-candidate record transfer 'owner path' --selection 'renewed-ci'" in command
+    assert "_release-candidate record 'owner path' --selection 'renewed-ci'" in command
 
 
 @pytest.mark.parametrize("tag", ["", "main", "v01.2.3", "v1.2.3; touch injected"])

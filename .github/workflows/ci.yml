@@ -85,6 +85,14 @@ jobs:
       github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact-id: ${{ steps.handoff.outputs.artifact-id }}
+      artifact-digest: ${{ steps.handoff.outputs.artifact-digest }}
+      package: ${{ steps.package.outputs.package }}
+      validated-attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,7 +112,33 @@ jobs:
         run: just release-dependencies
 
       - name: Verify clean default and all-feature packages
-        run: just release-package
+        run: just release-package "$RUNNER_TEMP/cargo-promotion"
+
+      - name: Record the verified Cargo archive
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --offline --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "markov-chain-monte-carlo").version')
+          archive="markov-chain-monte-carlo-$version.crate"
+          cargo_identity=$(cargo --version)
+          rustc_identity=$(rustc --version --verbose)
+          jq -n --arg cargo "$cargo_identity" --arg rustc "$rustc_identity" '{cargo: $cargo, rustc: $rustc}' > "$RUNNER_TEMP/tools.json"
+          uvx --no-config --isolated --managed-python --exclude-newer 2026-11-27T20:53:45Z \
+            --from research-repo-tools==0.3.3 research-repo-tools release evidence create tooling/release-evidence.toml \
+            --checkout "$PWD" --commit "$GITHUB_SHA" --version "$version" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --tools "$RUNNER_TEMP/tools.json" --archive "$RUNNER_TEMP/cargo-promotion/$archive" --output "$RUNNER_TEMP/cargo-promotion/validation.json"
+          printf 'package=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified Cargo package
+        id: handoff
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-producer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-promotion/
+          retention-days: 30
+          if-no-files-found: error
 
   release-evidence:
     needs: [repository-tooling, build, package]
@@ -112,71 +146,85 @@ jobs:
       github.repository == 'acgetchell/markov-chain-monte-carlo' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
       attestations: write
       id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
+      # The signer consumes inert bytes using the published supplier.
       - name: Install registry tooling runner
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.9"
+          version: "0.13.10"
           enable-cache: false
+          cache-python: false
 
-      - name: Fetch locked Cargo inputs for read-only verification
-        run: |
-          toolchain="$(uvx --no-config --isolated --managed-python --exclude-newer 2026-11-23T18:46:36Z \
-            --from research-repo-tools==0.3.2 python -I -c \
-            'from pathlib import Path; import tomllib; print(tomllib.loads(Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
-          rustup toolchain install "$toolchain" --profile minimal --no-self-update
-          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
-          RUSTUP_TOOLCHAIN="$toolchain" cargo fetch --locked
-          RUSTUP_TOOLCHAIN="$toolchain" cargo fetch --locked --manifest-path benches/diagnostic_backends/Cargo.toml
-
-      - name: Capture successful validation identities
+      - name: Authenticate the original package handoff
         env:
           GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.package.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.package.outputs.artifact-digest }}
+          PACKAGE_NAME: ${{ needs.package.outputs.package }}
+          VALIDATED_ATTEMPT: ${{ needs.package.outputs.validated-attempt }}
+        working-directory: ${{ runner.temp }}
         run: |
-          uvx --no-config --isolated --managed-python --exclude-newer 2026-11-23T18:46:36Z \
-            --from research-repo-tools==0.3.2 python -I - <<'PY'
+          uvx --no-config --isolated --managed-python --exclude-newer 2026-11-27T20:53:45Z \
+            --from research-repo-tools==0.3.3 python -I - <<'PY'
           import os
-          import sys
+          import re
           from pathlib import Path
-          from research_repo_tools.cli import main
-          from research_repo_tools.release_metadata import read_package_info
-          root = Path.cwd()
-          sys.exit(main([
-              "release", "evidence", "create", "tooling/release-evidence.toml",
-              "--checkout", str(root), "--commit", os.environ["GITHUB_SHA"],
-              "--version", read_package_info(root).version,
-              "--run-id", os.environ["GITHUB_RUN_ID"], "--attempt", os.environ["GITHUB_RUN_ATTEMPT"],
-              "--output", str(Path(os.environ["RUNNER_TEMP"]) / "release-evidence/validation.json"),
-          ]))
+
+          from research_repo_tools.release_evidence import verify_cargo_archive
+          from research_repo_tools.release_validation import api, artifact_identity, download_artifact, parse_release_json
+
+          repository = "acgetchell/markov-chain-monte-carlo"
+          package = "markov-chain-monte-carlo"
+          run, attempt = int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+          if os.environ["VALIDATED_ATTEMPT"] != str(attempt):
+              raise ValueError("package producer belongs to a different attempt")
+          name = os.environ["PACKAGE_NAME"]
+          match = re.fullmatch(r"markov-chain-monte-carlo-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.crate", name)
+          if match is None:
+              raise ValueError("unexpected Cargo package name")
+          identifier = int(os.environ["ARTIFACT_ID"])
+          commit = os.environ["GITHUB_SHA"]
+          current = api(f"actions/runs/{run}", repository=repository)
+          if (
+              (current["id"], current["run_attempt"], current["event"], current["path"], current["head_branch"], current["head_sha"])
+              != (run, attempt, "push", ".github/workflows/ci.yml", "main", commit)
+              or any(current[key]["full_name"] != repository for key in ("repository", "head_repository"))
+          ):
+              raise ValueError("package producer run changed")
+          artifact = artifact_identity(api(f"actions/artifacts/{identifier}", repository=repository), current, f"cargo-producer-{run}-{attempt}")
+          if artifact["id"] != identifier or artifact["digest"] != "sha256:" + os.environ["ARTIFACT_DIGEST"]:
+              raise ValueError("original package handoff identity changed")
+          directory = Path.cwd() / "cargo-promotion"
+          download_artifact(repository, artifact, directory, ("validation.json", name))
+          manifest = parse_release_json((directory / "validation.json").read_bytes())
+          if manifest["archive"]["file"] != name or manifest["archive"]["sha256"] != verify_cargo_archive(directory / name, package, match[1], commit):
+              raise ValueError("signed manifest does not bind the original Cargo archive")
+          if api(f"actions/runs/{run}", repository=repository).get("run_attempt") != attempt:
+              raise ValueError("package producer attempt changed during retrieval")
           PY
 
-      - name: Sign original main validation evidence
+      - name: Sign the original Cargo manifest
         id: validation
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: ${{ runner.temp }}/release-evidence/validation.json
+          subject-path: ${{ runner.temp }}/cargo-promotion/validation.json
           create-storage-record: false
 
       - name: Retain the signature bundle
         env:
           VALIDATION_BUNDLE: ${{ steps.validation.outputs.bundle-path }}
-        run: cp "$VALIDATION_BUNDLE" "$RUNNER_TEMP/release-evidence/validation.sigstore.json"
+        run: cp "$VALIDATION_BUNDLE" "$RUNNER_TEMP/cargo-promotion/validation.sigstore.json"
 
-      - name: Upload signed validation evidence
+      - name: Upload signed Cargo evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-evidence/
+          path: ${{ runner.temp }}/cargo-promotion/
           if-no-files-found: error
           retention-days: 30

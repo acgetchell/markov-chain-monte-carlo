@@ -180,7 +180,7 @@ default `origin/main` is checked against the live remote before review. If the l
 `git fetch origin`; a failed remote lookup also stops review. Explicit local bases such as `main` skip this remote check. The recipes do not fetch or change
 Git state.
 
-Both recipes invoke the published `research-repo-tools==0.3.2` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
+Both recipes invoke the published `research-repo-tools==0.3.3` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
 The shared package owns process-stub tests for review behavior; no live review is part of migration validation.
@@ -311,9 +311,11 @@ reports for publishing. RRT's optional PR evidence reuse requires a separate
 reviewed policy and does not supply MCMC's signed main-push package evidence.
 
 The main-push package job runs alongside native checks after repository tooling
-passes. The signer waits for all of them and requires successful package
-provenance and both feature selections. It fetches the locked Cargo metadata
-inputs without setting up or running the consumer Python environment.
+passes. `just release-package` uses RRT's clean Cargo dry runs in separate
+build directories and requires matching default and all-feature archive bytes.
+The producer retains the matching crate and its archive manifest. The signer
+waits for all jobs, authenticates the exact handoff artifact, and signs the
+manifest without checking out consumer code.
 See [release evidence](../RELEASING.md#2-verify-the-final-release-commit) for exact-source,
 approval and rerun behavior.
 
@@ -329,12 +331,11 @@ Both local and hosted repository tooling run this check alongside actionlint and
 Dependabot owns routine SHA/version bumps under the existing review policy.
 Maintainers reconcile partial groups through the shared updater, review its diff,
 and rerun `just actions-check`. Setup-uv resolves the latest stable release.
-CodeQL's repository latest release is a bundle rather than an Action version;
-advance all three explicit stable targets together in the policy before running
-the updater. Never resolve subpaths independently or maintain a second pin list.
-The consistency gate checks cross-file equality, full SHAs and version comments;
-zizmor's online audit checks remote SHA/version identity. Publishing workflow
-changes still require maintainer review.
+CodeQL publishes bundle releases alongside Action releases. Before running the
+updater, advance the three targets and the shared reviewed Action tag and peeled
+commit in `[[consistency.releases]]`. The offline gate checks every CodeQL
+subpath against that reviewed pair. zizmor's online audit checks remote
+SHA/version identity. Publishing workflow changes still require maintainer review.
 
 ## Dependabot Automation
 
@@ -478,7 +479,7 @@ The lightweight tooling layer mirrors the useful parts of the `delaunay` repo:
 - `.codecov.yml` configures coverage thresholds and ignores examples.
 - `.github/workflows/codeql.yml` runs CodeQL for Rust and GitHub Actions.
 - `.github/workflows/ci.yml` runs `just ci-repository-tooling` once on Linux and `just ci-native` on Linux, macOS, and Windows.
-  Trusted main pushes also run `just release-package` and sign the retained release evidence.
+  Trusted main pushes also run `just release-package` and sign the retained Cargo archive manifest.
 - `.github/actions/setup-toolchain` caches all declared managed tools, including both SARIF converters, by OS, architecture, and declarations.
   Its shared setup step uses the job's `GITHUB_TOKEN` for scanner release-metadata requests, with the caller's permissions and no token export to later steps.
 - `.github/workflows/semgrep-sarif.yml` uploads repository-owned Semgrep rule results to GitHub Code Scanning.
@@ -521,8 +522,9 @@ Optional `--previous-release`, `--date` and `--offline` arguments support explic
 Follow [RELEASING.md](../RELEASING.md) for the shared dependency refresh,
 preparation, retained-evidence publication, and post-merge order.
 
-Use `just release-publish "$TAG"` in a human GitHub CLI session to publish the
-reviewed draft after its benchmark asset is attached. Then use
+After the hosted benchmark verification succeeds, freeze the staging receipt
+with `just release-review "$TAG"`. Use `just release-publish "$TAG"` in a human
+GitHub CLI session to publish that reviewed draft. Then use
 `just release-upload "$TAG"` to dispatch the crates.io workflow with the existing
 reviewed acceptance. It requires environment approval before its Cargo upload.
 `just release-verify "$TAG"` checks the generated notes, required asset, and

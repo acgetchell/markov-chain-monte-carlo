@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import math
+import statistics
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -187,6 +188,33 @@ for bad in ([], [left], [left, [1, 2]], [left, left + [1]], [left, [1] * 4], [le
     execution = project.execute(notebook)
     assert execution.returncode == 0
     assert notebook.read_bytes() == before
+
+
+def test_discard_table_preserves_finite_means_and_mcse_at_extreme_scales() -> None:
+    import polars as pl
+
+    scales = [2.0**1021, 2.0**-900]
+    trace = pl.DataFrame(
+        {
+            "chain_id": [identifier for identifier in (0, 2**64 - 1) for _ in range(4)],
+            "step": [1, 2, 3, 4] * 2,
+            "energy": [draw * scale for scale in scales for draw in (1, 2, 3, 4)],
+        },
+        schema_overrides={"chain_id": pl.UInt64},
+    ).with_columns(pl.col("energy").alias("magnetization"), pl.lit(value=False).alias("accepted"), pl.lit(value=False).alias("proposed"))
+    notebook = REPO_ROOT / "notebooks/ising_trace_analysis.ipynb"
+    namespace: dict[str, Any] = {"pl": pl, "math": math, "statistics": statistics, "trace": trace, "analysis_max_lag": 3}
+    for cell in json.loads(notebook.read_bytes())["cells"]:
+        if cell["id"] in {"summarize-chains", "scalar-autocorrelation-estimators", "calculate-discard-sensitivity"}:
+            exec(compile("".join(cell["source"]), cell["id"], "exec"), namespace)  # noqa: S102 - run the checked-in estimators and table.
+    table = namespace["discard_sensitivity"]
+    assert table["chain_id"].to_list() == [0, 2**64 - 1]
+    assert namespace["summary"]["mean_energy"].to_list() == [2.5 * scale for scale in scales]
+    for row, scale in zip(table.iter_rows(named=True), scales, strict=True):
+        assert row["mean_energy"] == 2.5 * scale
+        assert row["pooled_mean_energy"] == 1.25 * scales[0]
+        # The four draws have sample variance 5/3 and integrated time 3/2 before scaling.
+        assert row["mcse_energy"] == pytest.approx(math.sqrt(5 / 8) * scale, rel=1e-14, abs=0)
 
 
 _PRODUCTION_SCOPE = "production_including_observation_excluding_warmup_export_and_analysis"

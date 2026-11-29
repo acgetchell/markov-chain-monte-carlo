@@ -19,6 +19,8 @@ from research_repo_tools.release_drafts import RECEIPT_SCHEMA
 from research_repo_tools.release_interfaces import load_receipt_policy
 from tooling import release_candidate as candidate
 
+from tests.tooling.support_evidence import staging_receipt
+
 ROOT = Path(__file__).resolve().parents[2]
 TAG = "v0.5.42"
 SHA = "a" * 40
@@ -104,6 +106,10 @@ def receipt_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
     (root / "Cargo.toml").write_text('[package]\nname = "markov-chain-monte-carlo"\nversion = "0.5.42"\n', encoding="utf-8", newline="\n")
     (root / "tooling").mkdir()
     (root / "tooling/draft-receipt.toml").write_bytes((ROOT / "tooling/draft-receipt.toml").read_bytes())
+    final = candidate.final_directory(owner, SHA, "reviewed")
+    final.mkdir(parents=True)
+    native = final / "native.json"
+    native.write_bytes(b"original verified native evidence\r\n")
     policy = load_receipt_policy(root / "tooling/draft-receipt.toml")
     target = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
     target_bytes = serialize_release_target(target)
@@ -115,7 +121,7 @@ def receipt_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
             "commit": SHA,
             "title": TAG,
             "notes_sha256": "b" * 64,
-            "selection_sha256": "c" * 64,
+            "selection_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
             "state": "captured",
             "release_id": 42,
         }
@@ -198,7 +204,7 @@ def receipt_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[st
     monkeypatch.setattr(release_receipts, "download_artifact", download)
     monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
     monkeypatch.setattr(candidate, "require_release_checkout", lambda *_args: None)
-    return {"root": root, "owner": owner, "run": run, "artifact": artifact, "jobs": jobs, "calls": calls, "responses": responses}
+    return {"root": root, "owner": owner, "run": run, "artifact": artifact, "jobs": jobs, "calls": calls, "responses": responses, "native": native}
 
 
 def test_automatic_receipt_retrieval_reuses_original_frozen_identity(receipt_provider: dict[str, Any]) -> None:
@@ -210,19 +216,36 @@ def test_automatic_receipt_retrieval_reuses_original_frozen_identity(receipt_pro
     assert candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed") == target
     assert {path.name: path.read_bytes() for path in target.parent.iterdir()} == original
     assert not any("actions/workflows/9/runs" in endpoint for endpoint in fixture["calls"])
+    with pytest.raises(RuntimeError, match="retrieval failed"):
+        candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed", run_id="78")
     fixture["artifact"]["digest"] = "sha256:" + "e" * 64
     with pytest.raises(RuntimeError, match="retrieval failed"):
         candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed")
     assert {path.name: path.read_bytes() for path in target.parent.iterdir()} == original
 
 
-@pytest.mark.parametrize("failure", ["attempt", "step", "missing", "ambiguous"])
+@pytest.mark.parametrize("native_matches", [True, False])
+def test_manual_run_requires_original_native_selection(receipt_provider: dict[str, Any], *, native_matches: bool) -> None:
+    fixture = receipt_provider
+    if native_matches:
+        target = candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed", run_id="77")
+        assert json.loads(target.read_bytes())["release_id"] == 42
+    else:
+        fixture["native"].write_bytes(b"different native evidence")
+        with pytest.raises(RuntimeError, match="retrieval failed"):
+            candidate.preparation_target(fixture["root"], fixture["owner"], "reviewed", run_id="77")
+        assert not (fixture["owner"] / "final" / SHA / "reviewed/preparation").exists()
+
+
+@pytest.mark.parametrize("failure", ["attempt", "step", "missing", "ambiguous", "native"])
 def test_automatic_receipt_selection_stops_without_output_on_invalid_evidence(receipt_provider: dict[str, Any], failure: str) -> None:
     fixture = receipt_provider
     if failure == "attempt":
         fixture["run"]["run_attempt"] = 2
     elif failure == "step":
         fixture["jobs"][1]["steps"][-1]["conclusion"] = "skipped"
+    elif failure == "native":
+        fixture["native"].write_bytes(b"replacement native evidence")
     else:
         history = fixture["responses"]["actions/workflows/9/runs?per_page=100&page=1"]["workflow_runs"]
         history[:] = [] if failure == "missing" else [*history, {**fixture["run"], "id": 78}]
@@ -237,26 +260,25 @@ def test_registry_dispatch_sends_the_reviewed_snapshot_and_reports_the_run(
 ) -> None:
     root, owner = tmp_path / "checkout", tmp_path / "owner"
     root.mkdir()
-    owner.mkdir()
     final = candidate.final_directory(owner, SHA, "reviewed")
     final.mkdir(parents=True)
-    publication = final / "publication-transfer.json"
+    publication = final / "transfer.json"
     target = ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG)
-    assets = {role: {"name": f"{role}.bin", "id": index, "sha256": "b" * 64} for index, role in enumerate((*candidate.ROLES, "attached"), 1)}
-    assets["attached"]["name"] = f"markov-chain-monte-carlo-{TAG}-criterion-baseline.tar.gz"
-    original = (
-        json.dumps(
-            {"schema": 1, "target": json.loads(serialize_release_target(target)), "acquisition": "c" * 64, "publication": "d" * 64, "assets": assets}
-        ).encode()
-        + b"\r\n"
-    )
-    publication.write_bytes(original)
     accepted = final / "acceptance.json"
     reviewed = b"original full acceptance\r\n"
+    files = {
+        "policy.json": b"policy",
+        "acceptance.json": reviewed,
+        candidate.archive_name(TAG): b"benchmark",
+        candidate.crate_name(TAG): b"crate",
+    }
+    original = json.dumps(staging_receipt(target, files)).encode() + b"\r\n"
+    digest = hashlib.sha256(original).hexdigest()
+    candidate.freeze(final, {publication.name: original, "target.json": serialize_release_target(target), "reviewed.sha256": digest.encode()})
     if failure != "missing-review":
         accepted.write_bytes(reviewed)
     monkeypatch.setattr(candidate, "release_tag", lambda _root: TAG)
-    monkeypatch.setattr(candidate, "record_path", lambda *_args: publication)
+    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
     verified: list[Path] = []
 
     def verify(_root: Path, _owner: Path, _selection: str, *, commit: str) -> Path:
@@ -288,6 +310,7 @@ def test_registry_dispatch_sends_the_reviewed_snapshot_and_reports_the_run(
         args = argv[1:]
         assert args[:9] == ["workflow", "run", "publish-crates.yml", "--repo", candidate.REPOSITORY, "--ref", TAG, "-f", f"tag={TAG}"]
         assert args[-2:] == ["-f", "acceptance=" + hashlib.sha256(reviewed).hexdigest()]
+        assert args[-4:-2] == ["-f", f"digest={digest}"]
         assert Path(args[10].removeprefix("candidate=@")).read_bytes() == original
         calls.append(args)
         code = (
@@ -356,10 +379,14 @@ def test_capture_cli_reports_success_only_after_owner_registration(
     monkeypatch.setattr(sys, "argv", ["release_candidate.py", "capture", str(other)])
     monkeypatch.setattr(candidate, "capture", lambda *_args, **_kwargs: {"owner_directory": str(other)})
 
-    with pytest.raises(ValueError, match="immutable output differs"):
+    with pytest.raises(SystemExit) as failure:
         candidate.main()
 
-    assert capsys.readouterr().out == ""
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert captured.out == ""
+    assert "immutable output differs" in captured.err
+    assert "Traceback" not in captured.err
     assert candidate.selected_owner(root) == owner.resolve()
 
 
@@ -398,11 +425,17 @@ def test_status_uses_original_checkpoint_and_raw_evidence_before_registration(
     checkpoint_path.mkdir(parents=True)
     owner = candidate.owner_directory(root, checkpoint)
     owner.mkdir(parents=True)
+    with pytest.raises(ValueError, match="preparation"):
+        candidate.release_status(root, "", "reviewed", checkpoint)
+    assert "Next:" not in capsys.readouterr().out
+    (owner / "preparation.json").write_bytes(b"original preparation")
+    with pytest.raises(ValueError, match="checkpoint header"):
+        candidate.release_status(root, "", "reviewed", checkpoint)
+    (checkpoint_path / "header.json").write_bytes(b"original checkpoint header")
     candidate.release_status(root, "", "reviewed", checkpoint)
     assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-resume", checkpoint]
     assert not (candidate.selection_directory(root) / "owner.json").exists()
 
-    (owner / "preparation.json").write_bytes(b"original preparation")
     (root / "scratch.run").write_bytes(b"original run")
     with pytest.raises(ValueError, match="without a complete matching handoff"):
         candidate.release_status(root, "", "reviewed", checkpoint)
@@ -436,12 +469,18 @@ def test_report_status_requires_every_publication_output(
         json.dumps({"current": current, "outputs": {name: {"sha256": hashlib.sha256(data).hexdigest()} for name, data in outputs.items()}}).encode()
     )
     payload, manifest = "original.run.json", "original.evidence.json"
-    for name in (payload, manifest):
-        (root / name).write_bytes(b"retained evidence")
+    for name, original in ((payload, "run.json"), (manifest, "evidence.json")):
+        (root / name).write_bytes(original.encode())
+        (owner / original).write_bytes(original.encode())
     monkeypatch.setattr(candidate, "load_performance_release", lambda *_args: SimpleNamespace(payload=payload, manifest=manifest))
 
     assert candidate.report_release_step(root, owner, ()) == ("just", "performance-doc", "--payload", payload, "--manifest", manifest)
     assert index in capsys.readouterr().out
+
+    (root / manifest).write_bytes(b"other acquisition")
+    with pytest.raises(ValueError, match="scratch evidence differs"):
+        candidate.report_release_step(root, owner, ())
+    assert (root / manifest).read_bytes() == b"other acquisition"
 
     (root / index).write_bytes(outputs[index])
     assert candidate.report_release_step(root, owner, ()) == ("just", "release-evidence")
@@ -467,6 +506,8 @@ def test_fresh_shell_status_uses_the_existing_selection_and_exact_ref(
         final.mkdir(parents=True)
         (final / "acceptance.json").write_bytes(b"original reviewed bytes")
     payload, manifest = "target/original.run.json", "target/original.evidence.json"
+    (owner / "run.json").write_bytes(b"retained payload")
+    (owner / "evidence.json").write_bytes(b"retained manifest")
     if phase == "promote-report":
         (root / "target").mkdir()
         (root / payload).write_bytes(b"retained payload")
@@ -542,16 +583,14 @@ def test_conflicting_owner_selection_stops_before_acquisition(owner_record: tupl
     candidate.remember_owner(root, owner)
     other = owner.parent / "new acquisition"
     monkeypatch.setattr(candidate, "load_performance_release", lambda *_args: None)
-    monkeypatch.setattr(candidate, "load_preparation", lambda *_args: None)
-    monkeypatch.setattr(candidate, "check_release_dependencies", lambda *_args: None)
-    monkeypatch.setattr(candidate, "measure_and_retain", lambda *_args, **_kwargs: pytest.fail("a known owner conflict must not start acquisition"))
+    monkeypatch.setattr(candidate, "measure_release", lambda *_args, **_kwargs: pytest.fail("a known owner conflict must not start acquisition"))
     with pytest.raises(ValueError, match="already selects a different original owner"):
         candidate.acquire(root, other, "target/new-checkpoint", resume=False, progress=candidate.ProgressReporter(mode="none"))
     assert not other.exists()
 
 
 @pytest.mark.parametrize(("tag", "diagnostic"), [(TAG, "acceptance.json"), ("v9.9.9", "requested publication tag differs")])
-def test_publish_recipe_rejects_wrong_tag_or_missing_review_before_sealing(tmp_path: Path, tag: str, diagnostic: str) -> None:
+def test_publish_recipe_rejects_wrong_tag_or_missing_review_before_publication(tmp_path: Path, tag: str, diagnostic: str) -> None:
     root, owner = tmp_path / "checkout", tmp_path / "owner"
     root.mkdir()
     owner.mkdir()
@@ -564,9 +603,7 @@ def test_publish_recipe_rejects_wrong_tag_or_missing_review_before_sealing(tmp_p
         f"sys.path.insert(0, {str(ROOT)!r})\n"
         "from tooling import release_candidate as candidate\n"
         f"candidate.resolve_revision = lambda *_args: {SHA!r}\n"
-        'def unexpected(*_args):\n    raise RuntimeError("attempted to create a new review")\n'
-        'def unexpected_seal(*_args):\n    raise RuntimeError("attempted to seal before review")\n'
-        "candidate.seal = unexpected_seal\n"
+        'def unexpected(*_args):\n    raise RuntimeError("invoked RRT before verifying the existing review")\n'
         "candidate.shared_main = unexpected\ncandidate.main()\n",
         encoding="utf-8",
         newline="\n",
@@ -582,6 +619,5 @@ def test_publish_recipe_rejects_wrong_tag_or_missing_review_before_sealing(tmp_p
     result = run_command("just", ["release-publish", tag, str(owner)], cwd=root, check=False)
     assert result.returncode != 0
     assert diagnostic in result.stderr
-    assert "attempted to create a new review" not in result.stderr
-    assert "attempted to seal before review" not in result.stderr
+    assert "invoked RRT before verifying the existing review" not in result.stderr
     assert not marker.exists()

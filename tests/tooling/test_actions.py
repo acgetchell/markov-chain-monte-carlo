@@ -27,7 +27,7 @@ def test_declared_pins_pass_without_resolution_or_file_changes(actions: Path, ca
     assert all(path.read_bytes() == data for path, data in before.items())
 
 
-@pytest.mark.parametrize("failure", ["composite", "codeql", "missing-comment", "floating"])
+@pytest.mark.parametrize("failure", ["composite", "codeql", "codeql-cross-subpath", "missing-comment", "floating"])
 def test_partial_bump_is_rejected_with_native_path_and_without_writes(actions: Path, failure: str) -> None:
     relative = ".github/actions/setup-toolchain/action.yml" if failure in {"composite", "floating"} else ".github/workflows/codeql.yml"
     path = actions / relative
@@ -35,13 +35,15 @@ def test_partial_bump_is_rejected_with_native_path_and_without_writes(actions: P
     pattern, replacement = {
         "composite": (rb"(uses: astral-sh/setup-uv@)[0-9a-f]{40}", rb"\g<1>" + b"a" * 40),
         "codeql": (rb"(uses: github/codeql-action/init@[0-9a-f]{40}) # v[\d.]+", rb"\g<1> # v0.0.0"),
+        "codeql-cross-subpath": (rb"(uses: github/codeql-action/analyze@)[0-9a-f]{40}", rb"\g<1>" + b"a" * 40),
         "missing-comment": (rb"(uses: github/codeql-action/init@[0-9a-f]{40}) # v[\d.]+", rb"\g<1>"),
         "floating": (rb"(uses: astral-sh/setup-uv@)[0-9a-f]{40}", rb"\g<1>v10"),
     }[failure]
     text = re.sub(pattern, replacement, original, count=1)
     assert text != original
     path.write_bytes(text)
-    with pytest.raises(ValueError, match=r".+") as error:
+    diagnostic = "reviewed release" if failure == "codeql-cross-subpath" else r".+"
+    with pytest.raises(ValueError, match=diagnostic) as error:
         action_checks.check(actions, actions / ".github/action-updates.toml", INPUTS)
     assert str(path) in str(error.value)
     assert path.read_bytes() == text

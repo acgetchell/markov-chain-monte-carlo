@@ -148,13 +148,13 @@ def test_release_credentials_and_shared_commands_are_separated() -> None:
     shared_pin = f"{shared_requirement.name}{shared_requirement.specifier}"
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release-benchmarks.yml").read_bytes())
     jobs = workflow["jobs"]
-    assert set(jobs) == {"fetch", "verify", "attach"}
-    for name in ("fetch", "attach"):
-        writer = jobs[name]
-        assert writer["permissions"]["contents"] == "write"
-        assert all("actions/checkout@" not in step.get("uses", "") for step in writer["steps"])
-        assert shared_pin in yaml.safe_dump(writer)
+    assert set(jobs) == {"fetch", "verify"}
+    writer = jobs["fetch"]
+    assert writer["permissions"]["contents"] == "write"
+    assert all("actions/checkout@" not in step.get("uses", "") for step in writer["steps"])
+    assert shared_pin in yaml.safe_dump(writer)
     verifier = jobs["verify"]
+    assert all("actions/upload-artifact@" not in step.get("uses", "") for step in verifier["steps"])
     assert verifier["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
     assert "persist-credentials: false" in yaml.safe_dump(verifier)
     assert 'just release-receive "$RUNNER_TEMP/accepted-candidate"' in yaml.safe_dump(verifier)

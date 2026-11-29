@@ -4,11 +4,12 @@ The fixture supplies synthetic Criterion bytes and inert provider responses;
 it never times Rust or represents the data as scientific measurements.
 """
 
+import hashlib
 import json
-import runpy
 import shutil
 import subprocess
 import tomllib
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,7 +21,7 @@ from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair
 from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive
 from research_repo_tools.cli import main as shared_main
 from research_repo_tools.common_measurement import DiscoveryPolicy
-from research_repo_tools.evidence import parse_evidence, serialize_evidence
+from research_repo_tools.evidence import deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.host_metadata import HostMetadata
 from research_repo_tools.measurement import load_measurement, resolve_revision
 from research_repo_tools.performance_progress import ProgressReporter
@@ -33,7 +34,7 @@ from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 from research_repo_tools.suite_runs import parse_suite_run
 from tooling import release_candidate as candidate
 
-from tests.tooling.support_evidence import EvidenceProvider, install_transfer, workflow_python
+from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, cargo_package, fetch_staged_assets, install_transfer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -80,7 +81,9 @@ def fixture_checkout(tmp_path: Path) -> Path:
     (root / "src").mkdir()
     (root / "src/lib.rs").write_bytes(b"pub fn fixture() -> u8 { 1 }\n")
     (root / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "criterion"\nversion = "0.8.2"\n')
-    (root / "pyproject.toml").write_bytes(b'[project]\nname = "fixture"\nversion = "0.0.0"\nrequires-python = ">=3.15"\n')
+    publishing = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["research-repo-tools"]["publishing"]
+    project = {"name": "fixture", "version": "0.0.0", "requires-python": ">=3.15"}
+    (root / "pyproject.toml").write_bytes(tomli_w.dumps({"project": project, "tool": {"research-repo-tools": {"publishing": publishing}}}).encode())
     (root / ".gitignore").write_bytes(b"/target/\n")
     (root / "README.md").write_bytes(b"# Fixture\n\n<!-- PERFORMANCE:BEGIN -->\nPending\n<!-- PERFORMANCE:END -->\n")
     package = root / "Cargo.toml"
@@ -153,7 +156,7 @@ def install_synthetic_criterion(root: Path, monkeypatch: pytest.MonkeyPatch, *, 
     return calls
 
 
-def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool = False) -> tuple[Path, Path]:
     """Return a disposable checkout and its independent owner after a resumed acquisition.
 
     Synthetic Criterion samples drive the real capture path. Interrupt the second
@@ -169,6 +172,16 @@ def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
     with pytest.raises(RuntimeError, match="fixture interruption"):
         candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
     assert sum("--save-baseline=retained" in command for command in calls) == 3
+    reservation = candidate.preparation_record(owner)
+    assert reservation.read_bytes() == (root / settings.preparation).read_bytes()
+    assert not owner.exists()
+    if legacy:
+        # Older runs saved the same original preparation directly in the owner.
+        reservation.parent.rename(owner)
+        monkeypatch.setattr(candidate, "measure_release", lambda *_args, **_kwargs: pytest.fail("legacy owner cannot start fresh"))
+    else:
+        monkeypatch.setattr(candidate, "measure_and_retain", lambda *_args, **_kwargs: pytest.fail("new checkpoints use RRT's owner handoff"))
+    (root / settings.preparation).unlink()
     candidate.acquire(root, owner, "target/checkpoint", resume=True, progress=ProgressReporter(mode="none"))
     assert sum("--save-baseline=retained" in command for command in calls) == 5
     evidence = parse_evidence((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes())
@@ -192,6 +205,7 @@ def forbid_acquisition(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(common_measurement, "run_command_live", forbidden)
     monkeypatch.setattr(criterion_inventory, "run_command", forbidden)
     monkeypatch.setattr(candidate, "measure_and_retain", forbidden)
+    monkeypatch.setattr(candidate, "measure_release", forbidden)
     monkeypatch.setattr(measurement, "measure_pair", forbidden)
 
 
@@ -245,21 +259,45 @@ def verify_series_attachment(root: Path, owner: Path, final: str, review: pytest
     policy = parse_candidate_policy((accepted.parent / "policy.json").read_bytes())
     assert serialize_evidence(verify_candidate_archive(archive, policy, accepted.read_bytes())) == original
     target = ReleaseTarget(candidate.REPOSITORY, policy.tag, 42, final, policy.tag)
-    files = {"policy": accepted.parent / "policy.json", "publication": owner / "publication.json", "acceptance": accepted, "archive": archive}
+    crate = candidate.crate_name(policy.tag)
+    files = (accepted.parent / "policy.json", accepted, archive)
+    payloads = {path.name: path.read_bytes() for path in files} | {crate: provider.crate}
     transfer = install_transfer(
         tmp_path,
         review,
         target,
-        {role: path.read_bytes() for role, path in files.items()},
-        ((owner / "acquisition.sha256").read_text(encoding="ascii").strip(), (owner / "publication.sha256").read_text(encoding="ascii").strip()),
+        payloads,
     )
-    payload = json.dumps(transfer["data"])
-    review.setenv("CANDIDATE_TRANSFER", payload)
-    runpy.run_path(str(workflow_python(tmp_path, "fetch")), run_name="__main__")
-    attached = candidate.receive(root, tmp_path / "accepted-candidate", payload.encode(), source=tmp_path / "incoming-candidate")
-    assert attached.read_bytes() == archive.read_bytes()
-    runpy.run_path(str(workflow_python(tmp_path, "attach")), run_name="__main__")
-    assert transfer["calls"].count("upload") == 1
+    payload = deterministic_json(transfer["data"])
+    digest = hashlib.sha256(payload).hexdigest()
+    assert fetch_staged_assets(tmp_path, payload, digest, review) == 0
+    verified = candidate.receive(root, tmp_path / "accepted-candidate", payload, digest, source=tmp_path / "incoming-candidate")
+    assert verified.read_bytes() == accepted.read_bytes()
+    assert list(verified.parent.iterdir()) == [verified]
+
+    review.setenv("GITHUB_WORKFLOW_REF", f"{candidate.REPOSITORY}/.github/workflows/publish-crates.yml@refs/tags/{policy.tag}")
+    review.setattr(candidate, "check_reviewed_release", lambda *_args, **_kwargs: replace(transfer["release"](), draft=False, immutable=True))
+
+    def download(_root: Path, _repository: str, _tag: str, name: str, path: Path, *, expected_sha256: str) -> None:
+        assert hashlib.sha256(payloads[name]).hexdigest() == expected_sha256
+        path.write_bytes(payloads[name])
+
+    review.setattr(candidate, "download_release_asset", download)
+    reconstructed = tmp_path / crate
+    reconstructed.write_bytes(provider.crate)
+    tools = tmp_path / "producer-tools.json"
+    tools.write_bytes(deterministic_json(CARGO_TOOLS))
+    reviewed = candidate.ReviewedAcceptance(hashlib.sha256(accepted.read_bytes()).hexdigest(), reconstructed, tools, expected=accepted.read_bytes())
+    published = tmp_path / "verified-for-cargo"
+    assert candidate.receive(root, published, payload, digest, source=reviewed).read_bytes() == accepted.read_bytes()
+    tools.write_bytes(deterministic_json(CARGO_TOOLS | {"rustc": "different toolchain"}))
+    with pytest.raises(ValueError, match="Cargo reproduction bytes or tools differ"):
+        candidate.receive(root, published, payload, digest, source=reviewed)
+    tools.write_bytes(deterministic_json(CARGO_TOOLS))
+    reconstructed.write_bytes(cargo_package(policy.tag[1:], final, extra=b"changed package"))
+    with pytest.raises(ValueError, match="transported candidate bytes differ"):
+        candidate.receive(root, published, payload, digest, source=reviewed)
+    assert (published / "acceptance.json").read_bytes() == accepted.read_bytes()
 
 
 def test_approved_series_initialization_then_counterbalanced_successor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,6 +365,10 @@ def retained_acquisition(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
         return acquire_fixture(tmp_path_factory.mktemp("candidate template"), patch)
 
 
+def test_resume_original_owner_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    acquire_fixture(tmp_path, monkeypatch, legacy=True)
+
+
 @pytest.fixture
 def acquired(retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """Copy the checkout and owner for one test, omitting target and substituting provider responses.
@@ -371,6 +413,56 @@ def test_capture_rejects_stale_owner_before_restoring_scratch(acquired: tuple[Pa
     assert not any((root / path).exists() for path in (settings.preparation, settings.payload, settings.manifest))
 
 
+def test_capture_after_shared_measurement_recovers_reserved_preparation_and_scratch(acquired: tuple[Path, Path]) -> None:
+    root, completed = acquired
+    owner = completed.with_name("interrupted owner")
+    reserved = owner.with_name(owner.name + ".pending")
+    reserved.mkdir()
+    original = (completed / "preparation.json").read_bytes()
+    (reserved / "preparation.json").write_bytes(original)
+    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(original).current_revision)
+    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
+    payload, manifest = root / settings.payload, root / settings.manifest
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes((completed / "run.json").read_bytes())
+    manifest.write_bytes(b"{}")
+    command = candidate.retained_capture_command(root, owner, settings.payload, settings.manifest)
+    assert command == ("just", "performance-capture", str(owner), "--retained-scratch")
+    with pytest.raises(ValueError, match="evidence manifest fields"):
+        candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["capture", *command[2:]]))
+    assert not (owner / "evidence.json").exists()
+    assert (reserved / "preparation.json").read_bytes() == original
+    manifest.write_bytes((completed / "evidence.json").read_bytes())
+    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["capture", *command[2:]]))
+    assert candidate.selected_owner(root) == owner
+    assert {p.name: p.read_bytes() for p in owner.iterdir()} == {p.name: p.read_bytes() for p in completed.iterdir()}
+
+
+def test_fresh_acquisition_can_retry_after_dependency_preflight_fails(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, completed = acquired
+    owner = completed.with_name("new owner")
+    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
+    original = (completed / "preparation.json").read_bytes()
+    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(original).current_revision)
+    scratch = root / settings.preparation
+    scratch.parent.mkdir(parents=True)
+    scratch.write_bytes(original)
+    calls = []
+
+    def fail_preflight(*_args: object, **_kwargs: object) -> None:
+        calls.append(None)
+        message = "missing dependency evidence"
+        raise ValueError(message)
+
+    monkeypatch.setattr(dependency_provenance, "check_release_dependencies", fail_preflight)
+    monkeypatch.setattr(candidate, "measure_release", performance_release.measure_release)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="missing dependency evidence"):
+            candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+        assert not owner.with_name(owner.name + ".pending").exists()
+    assert len(calls) == 2
+
+
 def test_capture_preserves_conflicting_scratch_preparation(acquired: tuple[Path, Path]) -> None:
     root, owner = acquired
     original = (owner / "preparation.json").read_bytes()
@@ -401,8 +493,11 @@ def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(acq
     assert preflight["identity"] == parse_candidate_policy(original["policy.json"]).identity
     assert "docs/performance/current.md" in preflight["changed_paths"]
     assert not (owner / "final").exists()
-    accepted = candidate.verify(root, owner)
+    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["verify"]))
+    selection = json.loads(capsys.readouterr().out)
+    accepted = Path(selection["acceptance"])
     original_acceptance = accepted.read_bytes()
+    assert selection["sha256"] == hashlib.sha256(original_acceptance).hexdigest()
     assert candidate.verify_existing(root, owner, "reviewed") == accepted
     assert accepted.read_bytes() == original_acceptance
     archive = candidate.archive(owner, final)
@@ -417,6 +512,19 @@ def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(acq
     assert (root / "docs/assets/release-performance.csv").is_file()
     assert (root / "docs/assets/release-performance.svg").is_file()
     assert {name: (owner / name).read_bytes() for name in original} == original
+
+
+def test_pending_sarif_check_blocks_first_acceptance(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    root, owner = acquired
+    commit_sha = resolve_revision(root, "HEAD")
+    provider = EvidenceProvider(commit_sha)
+    sarif = next(check for check in provider.checks if check["name"] == "Clippy SARIF Analysis")
+    sarif.update(status="in_progress", conclusion=None)
+    provider.install(monkeypatch)
+    with pytest.raises(RuntimeError, match="candidate verification failed"):
+        candidate.verify(root, owner)
+    assert "Clippy SARIF Analysis" in capsys.readouterr().err
+    assert not (candidate.final_directory(owner, commit_sha, "reviewed") / "acceptance.json").exists()
 
 
 def test_shared_tagger_leaves_ref_absent_until_dependency_preflight_passes(

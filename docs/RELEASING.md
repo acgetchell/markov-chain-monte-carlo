@@ -6,12 +6,12 @@
 2. After merge, wait for the exact main-push CI run and the separate SARIF
    checks. Run `just release-evidence`, create the annotated tag with
    `just tag "$TAG"`, then push it explicitly.
-3. Let GitHub prepare the draft. Stage and attach the accepted benchmark
-   archive, then review the draft and publish it from a maintainer GitHub CLI
-   session.
+3. Let GitHub prepare the draft. Stage the accepted benchmark and signed Cargo
+   archives together, then verify and review that batch before publishing from
+   a maintainer GitHub CLI session.
 4. Dispatch crates.io publication from the retained acceptance and approve the
    protected `crates-io` deployment after its verification job succeeds.
-5. Verify the exact registry version, a fresh Cargo consumer, and Zenodo
+5. Verify the registry checksum, a fresh Cargo consumer, and Zenodo
    metadata. Record the evidence in the release tracker.
 
 Run `just release-status` from the prepared checkout after an interruption or in
@@ -178,9 +178,10 @@ the generated README section, CSV, and SVG before accepting the commit.
 just release-evidence
 ```
 
-Review the retained acquisition against the final commit and its signed native
-and Cargo package checks before tagging. Record the original run, attempt, and
-artifact identities. See [Reusable CI evidence](#reusable-ci-evidence).
+The evidence command requires all configured checks on the exact commit,
+including both SARIF analyses. Review the retained acquisition and signed Cargo
+archive before tagging. Record the original run, attempt, and artifact
+identities. See [Reusable CI evidence](#reusable-ci-evidence).
 
 ### 3. Create the annotated tag
 
@@ -206,16 +207,21 @@ Wait for the original `Prepare GitHub release` run to succeed. The tag push
 creates the draft and a receipt that binds its release ID. Use
 `just release-status` to inspect progress.
 
-### 6. Attach accepted benchmarks and review the draft
+### 6. Stage and review the release batch
 
 ```bash
 just release-stage
 just release-benchmarks "$TAG"
 ```
 
-Wait for `Release Benchmarks` to succeed. Review the draft title, generated
-notes, and attached `markov-chain-monte-carlo-$TAG-criterion-baseline.tar.gz`.
-Keep the release in draft state until that review is complete.
+Wait for `Release Benchmarks` to verify that receipt. Inspect the draft title,
+generated notes, and all four assets. They are the canonical benchmark archive,
+the signed `.crate`, `policy.json`, and `acceptance.json`. The acceptance embeds
+the original publication receipt and its SHA-256. Then freeze the reviewed RRT receipt digest.
+
+```bash
+just release-review "$TAG"
+```
 
 ### 7. Publish the reviewed draft and approve Cargo publication
 
@@ -224,10 +230,15 @@ just release-publish "$TAG"
 just release-upload "$TAG"
 ```
 
-The first command confirms the immutable GitHub release. Run the upload command
-after that succeeds. It sends the independently retained acceptance and asset
-identities to the workflow for this tag. Open the dispatch run and approve the
-protected **crates-io** deployment after verification succeeds.
+RRT compares the complete asset inventory with the reviewed receipt before
+publishing and checks the immutable result. Keep other draft writers idle
+through confirmation. The upload command dispatches the same receipt and the
+independently reviewed acceptance. Approve the protected **crates-io**
+deployment after the job verifies the reproduced crate. After approval, a
+read-only source mount supplies the signed commit to an isolated build. The
+workflow checks the frozen acceptance, packages the crate in the pinned upload
+image, compares its SHA-256, and checks registry absence. Only then does it
+request a short-lived token and pass it to Cargo in a fresh container.
 
 ### 8. Verify registry availability and downstream resolution
 
@@ -235,6 +246,7 @@ protected **crates-io** deployment after verification succeeds.
 just release-verify "$TAG"
 ```
 
+The check compares the crates.io SHA-256 with the immutable GitHub crate asset.
 Check a [fresh Cargo consumer](dev/release-recovery.md#verify-a-fresh-cargo-consumer)
 and the new Zenodo version reached from concept DOI `10.5281/zenodo.20033111`.
 Record the release commit, run and attempt IDs, artifact IDs and digests,
@@ -243,9 +255,10 @@ registry checksum, and consumer results in the
 
 ## Reusable CI evidence
 
-The final main-push run signs the exact source after native CI and default and
-all-feature package verification. Tagging, draft preparation, and attachment
-reuse that evidence and the original measurement. See the
+The final main-push run retains matching default and all-feature Cargo archive
+bytes. A checkout-free signer authenticates the producer handoff and signs the
+archive manifest. Tagging, draft preparation, and staging reuse that evidence
+and the original measurement. See the
 [evidence policy and retained records](dev/release-recovery.md#evidence-policy).
 
 ## Recovering a failed run

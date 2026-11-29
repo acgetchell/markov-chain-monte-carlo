@@ -23,7 +23,7 @@ dependency-source name *args:
 
 rrt := "uv run --locked --group dev research-repo-tools"
 _run := rrt + " toolchain run --"
-release_rrt := "uv run --no-config --no-project --isolated --managed-python --exclude-newer 2026-11-23T18:46:36Z --with research-repo-tools==0.3.2 python -I -m research_repo_tools"
+release_rrt := "uv run --no-config --no-project --isolated --managed-python --exclude-newer 2026-11-27T20:53:45Z --with research-repo-tools==0.3.3 python -I -m research_repo_tools"
 actions_inputs := quote(".github/workflows") + " " + quote(".github/actions/setup-toolchain/action.yml")
 
 # Validate coupled Actions pins without network access or environment sync.
@@ -470,7 +470,7 @@ python-fix: sync
 python-typecheck: sync
     uv run --locked --no-sync --no-python-downloads research-repo-tools python typecheck
 
-# Dispatch retained archive attachment from the original Step 1 transfer.
+# Dispatch verification of the original complete staging receipt.
 [group('release')]
 release-benchmarks tag owner="" selection="reviewed": _ensure-jq
     #!/usr/bin/env bash
@@ -481,10 +481,11 @@ release-benchmarks tag owner="" selection="reviewed": _ensure-jq
         echo "Select the transfer file or the release owner and selection." >&2
         exit 2
     fi
-    transfer="${CANDIDATE_TRANSFER_FILE-$(just --quiet _release-candidate record transfer {{ quote(owner) }} --selection {{ quote(selection) }})}"
+    transfer="${CANDIDATE_TRANSFER_FILE-$(just --quiet _release-candidate record {{ quote(owner) }} --selection {{ quote(selection) }})}"
     [[ -f "$transfer" && -r "$transfer" ]] || { echo "The selected transfer must be a readable file." >&2; exit 2; }
-    jq -e --arg tag "$tag" '.schema == 1 and .target.repository == "acgetchell/markov-chain-monte-carlo" and .target.tag == $tag and .target.expected_title == $tag' -- "$transfer" >/dev/null
-    gh workflow run release-benchmarks.yml --repo acgetchell/markov-chain-monte-carlo --ref "$tag" -f "tag=$tag" -F "candidate=@$transfer"
+    jq -e --arg tag "$tag" '.schema == "research-repo-tools/release-asset-batch/v1" and .state == "complete" and .target.repository == "acgetchell/markov-chain-monte-carlo" and .target.tag == $tag and .target.expected_title == $tag' -- "$transfer" >/dev/null
+    digest=$(sha256sum < "$transfer")
+    gh workflow run release-benchmarks.yml --repo acgetchell/markov-chain-monte-carlo --ref "$tag" -f "tag=$tag" -F "candidate=@$transfer" -f "digest=${digest%% *}"
 
 # Bind the original acquisition to clean HEAD and signed native/package evidence.
 [group('release')]
@@ -503,7 +504,7 @@ release-status owner="" selection="reviewed" checkpoint="target/bench-reports/re
 [group('release')]
 [positional-arguments]
 [private]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-23T18:46:36Z", "--with", "research-repo-tools==0.3.2", "python", "-I")]
+[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-27T20:53:45Z", "--with", "research-repo-tools==0.3.3", "python", "-I")]
 _release-candidate *args:
     import runpy
     from pathlib import Path
@@ -523,19 +524,32 @@ release-archive owner="" selection="reviewed": (_release-candidate "archive" own
 release-assets +args:
     {{ release_rrt }} release --isolated-runtime assets "$@"
 
-# Stage accepted inert files and retain their original provider IDs and hashes.
+# Stage the signed Cargo archive and the accepted benchmark evidence in one batch.
 [group('release')]
-release-stage owner="" target="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--target" target)
+release-stage owner="" run_id="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--run-id" run_id)
 
-# Freeze the canonical attachment before publishing an immutable release.
+# Review the complete RRT staging receipt before GitHub publication.
 [group('release')]
-release-publication owner="" selection="reviewed": (_release-candidate "seal" owner "--selection" selection)
+release-review tag owner="" selection="reviewed": (_release-candidate "review" tag owner "--selection" selection)
 
 # Verify independent maintainer dispatch inputs without builds or acquisition.
 [group('release')]
 [positional-arguments]
 release-receive destination *args:
     just _release-candidate receive "$@"
+
+# Reproduce and verify the signed package under the same gates on both sides of approval.
+[positional-arguments]
+[private]
+_registry-candidate work *approval:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    work=$1
+    shift
+    just release-dependency-builds
+    just release-reproduce "$work/reproduced"
+    just release-receive "$work/accepted-candidate" --published "$@" \
+        --reproduced-archive "$work/reproduced/package/markov-chain-monte-carlo-${RELEASE_TAG#v}.crate" --tools "$work/reproduced/tools.json"
 
 # Dispatch Cargo publication from the existing independently reviewed acceptance.
 [group('release')]
@@ -544,7 +558,7 @@ release-upload tag owner="" selection="reviewed": (_release-candidate "upload" t
 # Native-only diagnostic; candidate reuse requires release-evidence.
 [group('release')]
 [positional-arguments]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-23T18:46:36Z", "--with", "research-repo-tools==0.3.2", "python", "-I")]
+[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-27T20:53:45Z", "--with", "research-repo-tools==0.3.3", "python", "-I")]
 release-native-evidence *args:
     import sys
     import tempfile
@@ -568,12 +582,22 @@ release-gate tag:
 release-notes tag:
     {{ rrt }} changelog notes {{ quote(tag) }}
 
-# Verify clean default and all-feature packages without uploading.
+# Verify clean default and all-feature packages and optionally retain their matching bytes.
 [group('release')]
-release-package:
-    {{ _run }} research-repo-tools validation cargo-metadata --package markov-chain-monte-carlo
-    {{ _run }} cargo publish --locked --package markov-chain-monte-carlo --registry crates-io --dry-run
-    {{ _run }} cargo publish --locked --package markov-chain-monte-carlo --registry crates-io --dry-run --all-features
+release-package directory="":
+    {{ _run }} research-repo-tools validation cargo-package --package markov-chain-monte-carlo{{ if directory == "" { "" } else { " --output " + quote(directory) } }}
+
+# Reproduce the Cargo archive and tool identities before obtaining registry credentials.
+[group('release')]
+release-reproduce directory:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    destination={{ quote(directory) }}
+    mkdir "$destination"
+    {{ rrt }} toolchain run --tool cargo -- cargo package --locked --package markov-chain-monte-carlo --no-verify --target-dir "$destination"
+    cargo_identity=$({{ rrt }} toolchain run --tool cargo -- cargo --version)
+    rustc_identity=$({{ rrt }} toolchain run --tool cargo -- rustc --version --verbose)
+    jq -n --arg cargo "$cargo_identity" --arg rustc "$rustc_identity" '{cargo: $cargo, rustc: $rustc}' > "$destination/tools.json"
 
 # Approve GitHub publication after rechecking the existing review and archive.
 [group('release')]
@@ -582,12 +606,12 @@ release-publish tag owner="" selection="reviewed": (_release-candidate "publish"
 # Require the stable GitHub Release/assets and exact published registry version.
 [group('release')]
 release-verify tag target="":
-    {{ rrt }} release verify {{ quote(tag) }} --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }}
+    {{ rrt }} release verify {{ quote(tag) }} --require-crate-asset --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }}
 
 # Observe immutable GitHub assets and the exact registry version without using the checkout.
 [group('release')]
 release-visibility tag target="":
-    {{ release_rrt }} release visibility --repository acgetchell/markov-chain-monte-carlo --registry crates-io --package markov-chain-monte-carlo --required-asset {{ quote("markov-chain-monte-carlo-" + tag + "-criterion-baseline.tar.gz") }} --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }} -- {{ quote(tag) }}
+    {{ release_rrt }} release visibility --repository acgetchell/markov-chain-monte-carlo --registry crates-io --package markov-chain-monte-carlo --required-asset {{ quote("markov-chain-monte-carlo-" + tag + "-criterion-baseline.tar.gz") }} --required-asset {{ quote("markov-chain-monte-carlo-" + replace_regex(tag, "^v", "") + ".crate") }} --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }} -- {{ quote(tag) }}
 
 # Require matching final changelog, package and citation metadata.
 [group('release')]
