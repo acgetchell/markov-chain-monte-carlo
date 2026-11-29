@@ -414,8 +414,9 @@ def test_cli_recovers_the_registered_owner_without_shell_context(
     assert json.loads(capsys.readouterr().out)["sha256"] == hashlib.sha256(accepted.read_bytes()).hexdigest()
 
 
+@pytest.mark.parametrize("explicit_owner", [False, True])
 def test_status_uses_original_checkpoint_and_raw_evidence_before_registration(
-    owner_record: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    owner_record: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, explicit_owner: bool
 ) -> None:
     root, _unused_owner = owner_record
     checkpoint = "target/original checkpoint"
@@ -423,34 +424,58 @@ def test_status_uses_original_checkpoint_and_raw_evidence_before_registration(
     monkeypatch.setattr(candidate, "load_performance_release", lambda *_args: SimpleNamespace(payload="scratch.run", manifest="scratch.evidence"))
     checkpoint_path = root / checkpoint
     checkpoint_path.mkdir(parents=True)
-    owner = candidate.owner_directory(root, checkpoint)
+    owner = root.parent / "selected owner" if explicit_owner else candidate.owner_directory(root, checkpoint)
+    explicit = str(owner) if explicit_owner else ""
     owner.mkdir(parents=True)
     with pytest.raises(ValueError, match="preparation"):
-        candidate.release_status(root, "", "reviewed", checkpoint)
+        candidate.release_status(root, explicit, "reviewed", checkpoint)
     assert "Next:" not in capsys.readouterr().out
     (owner / "preparation.json").write_bytes(b"original preparation")
     with pytest.raises(ValueError, match="checkpoint header"):
-        candidate.release_status(root, "", "reviewed", checkpoint)
+        candidate.release_status(root, explicit, "reviewed", checkpoint)
     (checkpoint_path / "header.json").write_bytes(b"original checkpoint header")
-    candidate.release_status(root, "", "reviewed", checkpoint)
-    assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-resume", checkpoint]
+    candidate.release_status(root, explicit, "reviewed", checkpoint)
+    expected = ["Next:", "just", "performance-resume", checkpoint]
+    if explicit_owner:
+        expected.extend(["--owner-directory", str(owner)])
+    assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == expected
     assert not (candidate.selection_directory(root) / "owner.json").exists()
 
     (root / "scratch.run").write_bytes(b"original run")
     with pytest.raises(ValueError, match="without a complete matching handoff"):
-        candidate.release_status(root, "", "reviewed", checkpoint)
+        candidate.release_status(root, explicit, "reviewed", checkpoint)
     (root / "scratch.evidence").write_bytes(b"original evidence")
-    candidate.release_status(root, "", "reviewed", checkpoint)
+    candidate.release_status(root, explicit, "reviewed", checkpoint)
     assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-capture", str(owner), "--retained-scratch"]
 
     (owner / "run.json").write_bytes(b"original run")
     (owner / "evidence.json").write_bytes(b"original evidence")
-    candidate.release_status(root, "", "reviewed", checkpoint)
+    candidate.release_status(root, explicit, "reviewed", checkpoint)
     assert shlex.split(capsys.readouterr().out.splitlines()[-1]) == ["Next:", "just", "performance-capture", str(owner)]
     assert sorted(path.name for path in owner.iterdir()) == ["evidence.json", "preparation.json", "run.json"]
     (owner / "preparation.json").unlink()
     with pytest.raises(ValueError, match="without a complete matching handoff"):
+        candidate.release_status(root, explicit, "reviewed", checkpoint)
+
+
+def test_status_suggests_removing_only_an_empty_abandoned_reservation(owner_record: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, _ = owner_record
+    checkpoint = "target/original checkpoint"
+    owner = candidate.owner_directory(root, checkpoint)
+    pending = owner.with_name(owner.name + ".pending")
+    pending.mkdir(parents=True)
+    monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
+    monkeypatch.setattr(candidate, "load_performance_release", lambda *_args: SimpleNamespace(payload="scratch.run", manifest="scratch.evidence"))
+    with pytest.raises(ValueError, match="Confirm no acquisition writer is active") as error:
         candidate.release_status(root, "", "reviewed", checkpoint)
+    assert shlex.join(("rmdir", str(pending))) in str(error.value)
+    assert list(pending.iterdir()) == []
+
+    saved = pending / "preparation.json"
+    saved.write_bytes(b"original preparation")
+    with pytest.raises(ValueError, match="restore the owner record"):
+        candidate.release_status(root, "", "reviewed", checkpoint)
+    assert saved.read_bytes() == b"original preparation"
 
 
 @pytest.mark.parametrize("index_contents", [None, b"prior index"])

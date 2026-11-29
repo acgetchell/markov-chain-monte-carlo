@@ -891,14 +891,21 @@ def release_status(root: Path, explicit: str, selection: str, checkpoint: str) -
     next_command: tuple[str, ...]
     if not registered and not (explicit and (owner / "policy.json").is_file()):
         settings = load_performance_release(root, SETTINGS)
+        pending = owner.with_name(owner.name + ".pending")
         if recovery := retained_capture_command(root, owner, settings.payload, settings.manifest):
             next_command = recovery
         elif (root / checkpoint).exists():
-            if not (root / checkpoint / "header.json").is_file() or not preparation_record(owner).is_file() or owner != owner_directory(root, checkpoint):
+            if not (root / checkpoint / "header.json").is_file() or not preparation_record(owner).is_file():
                 message = "restore the original preparation and matching checkpoint header before resuming"
                 raise ValueError(message)
             next_command = ("just", "performance-resume", checkpoint)
-        elif explicit or owner.exists() or owner.with_name(owner.name + ".pending").exists():
+            if explicit:
+                next_command += ("--owner-directory", str(owner))
+        elif not owner.exists() and pending.is_dir() and not any(pending.iterdir()):
+            command = shlex.join(("rmdir", str(pending)))
+            message = f"empty acquisition reservation. Confirm no acquisition writer is active, then run {command} and retry the original fresh acquisition"
+            raise ValueError(message)
+        elif explicit or owner.exists() or pending.exists():
             message = "original evidence or matching checkpoint is unavailable; restore the owner record before continuing"
             raise ValueError(message)
         else:

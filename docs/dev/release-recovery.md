@@ -10,14 +10,19 @@ to reconcile unexpected or incomplete state before continuing.
 
 The default checkpoint is `target/bench-reports/release-checkpoint`. If you chose
 a different checkout-relative path, pass it to `just release-status --checkpoint PATH`
-and `just performance-resume PATH`. Keep the original preparation and owner.
+and `just performance-resume PATH`. If you selected an owner with
+`--owner-directory`, use `just release-status "$OWNER" --checkpoint PATH`.
+Its resume command passes that same owner to `just performance-resume`.
 Fresh acquisitions reserve the preparation in `$OWNER.pending/preparation.json`
 before timing. RRT captures the complete handoff in `$OWNER` before report
 promotion. Preserve both directories. Older interrupted runs keep their
 preparation directly in `$OWNER` and resume with the same command.
 If preflight fails before RRT creates a checkpoint or retains evidence, correct
 the reported error and retry the fresh acquisition with the same paths.
-If only the preparation reservation survives, inspect the original checkpoint
+If the reservation directory is empty and no checkpoint, owner or raw evidence
+exists, confirm the acquisition process has stopped. Use the `rmdir` command
+printed by `release-status`, then retry with the original checkpoint and owner.
+If the reservation contains the preparation, inspect the original checkpoint
 location and restore its backup before resuming. A fresh acquisition requires
 a separate checkpoint and owner.
 RRT reuses complete suite pairs with their original measurement sessions and

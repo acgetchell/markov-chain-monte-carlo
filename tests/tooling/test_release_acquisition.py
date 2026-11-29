@@ -26,6 +26,8 @@ def test_release_prepares_before_measurement_and_readme_remains_separate() -> No
     captured = dry_run(ROOT, "performance-release", ["json", "60"]).stderr
     assert "--progress 'json' --progress-cadence '60'" in captured
     assert captured.count("tooling/release_candidate.py acquire") == 1
+    resume = dry_run(ROOT, "performance-resume", ["original checkpoint", "--owner-directory", "external owner"]).stderr
+    assert "args=(--checkpoint 'original checkpoint' --owner-directory 'external owner')" in resume
     publication = dry_run(ROOT, "performance-readme").stderr
     assert "performance readme tooling/performance-release.toml" in publication
     assert "performance measure" not in publication

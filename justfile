@@ -420,14 +420,15 @@ performance-prepare *args: sync
     uv run --locked --group dev research-repo-tools performance prepare tooling/performance-release.toml "$@"
 
 # Acquire once under the original external owner; resume uses the same checkpoint.
+[arg('owner', long='owner-directory')]
 [group('benchmarks and performance')]
-performance-release progress="human" cadence="300" checkpoint="target/bench-reports/release-checkpoint" mode="fresh": sync
+performance-release progress="human" cadence="300" checkpoint="target/bench-reports/release-checkpoint" mode="fresh" owner="": sync
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p target/bench-reports/release-signal
     started=$(date +%s)
     trap 'status=$?; elapsed=$(($(date +%s) - started)); printf "performance-release: %s seconds; exit %s\n" "$elapsed" "$status" | tee target/bench-reports/release-signal/runtime.txt' EXIT
-    args=(--checkpoint {{ quote(checkpoint) }})
+    args=(--checkpoint {{ quote(checkpoint) }}{{ if owner == "" { "" } else { " --owner-directory " + quote(owner) } }})
     case {{ quote(mode) }} in
         fresh)
             if [[ -e {{ quote(checkpoint) }} ]]; then
@@ -442,8 +443,9 @@ performance-release progress="human" cadence="300" checkpoint="target/bench-repo
     {{ _run }} python -I tooling/release_candidate.py acquire --progress {{ quote(progress) }} --progress-cadence {{ quote(cadence) }} "${args[@]}"
 
 # Resume eligible missing work without repeating complete suite pairs.
+[arg('owner', long='owner-directory')]
 [group('benchmarks and performance')]
-performance-resume checkpoint="target/bench-reports/release-checkpoint" progress="human" cadence="300": (performance-release progress cadence checkpoint "resume")
+performance-resume checkpoint="target/bench-reports/release-checkpoint" progress="human" cadence="300" owner="": (performance-release progress cadence checkpoint "resume" owner)
 
 # Retry original receipt capture independently of acquisition and report promotion.
 [group('benchmarks and performance')]
