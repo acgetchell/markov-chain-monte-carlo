@@ -23,8 +23,9 @@ If the reservation directory is empty and no checkpoint, owner or raw evidence
 exists, confirm the acquisition process has stopped. Use the `rmdir` command
 printed by `release-status`, then retry with the original checkpoint and owner.
 If the reservation contains the preparation, inspect the original checkpoint
-location and restore its backup before resuming. A fresh acquisition requires
-a separate checkpoint and owner.
+location and restore its backup before resuming. If the process stopped before
+timing, confirm that no writer is active and no measurements exist, move the
+whole reservation to an unused backup path, and retry the original fresh acquisition.
 RRT reuses complete suite pairs with their original measurement sessions and
 recollects an interrupted pair as a unit.
 

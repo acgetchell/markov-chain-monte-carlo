@@ -279,16 +279,19 @@ def acquisition_preparation(root: Path, settings: PerformanceRelease, owner: Pat
     try:
         freeze(pending, {"preparation.json": original})
         yield preparation
-    except Exception:
+    except Exception as error:
         # A normal preflight failure precedes journal creation and every timed unit.
-        if not any(path.exists() for path in (journal, owner, root / settings.payload, root / settings.manifest)):
-            saved = pending / "preparation.json"
-            entries = set(pending.iterdir())
-            if entries == {saved} and saved.is_file() and saved.read_bytes() == original:
-                saved.unlink()
-                entries.clear()
-            if not entries:
-                pending.rmdir()
+        try:
+            if not any(path.exists() for path in (journal, owner, root / settings.payload, root / settings.manifest)):
+                saved = pending / "preparation.json"
+                entries = set(pending.iterdir())
+                if entries == {saved} and saved.is_file() and saved.read_bytes() == original:
+                    saved.unlink()
+                    entries.clear()
+                if not entries:
+                    pending.rmdir()
+        except OSError as cleanup:
+            error.add_note(f"Could not clean up acquisition reservation {pending}: {cleanup}")
         raise
 
 
@@ -829,6 +832,26 @@ def draft_release_step(root: Path, final: Path, release: GitHubRelease, commit: 
     tag = release.tag
     transfer_path = final / "transfer.json"
     if not transfer_path.is_file():
+        if (final / "recovery/selection.json").is_file():
+            target = parse_release_target((final / "recovery/target.json").read_bytes())
+            if (target.repository, target.tag, target.commit, target.release_id, target.expected_title) != (REPOSITORY, tag, commit, release.identifier, tag):
+                message = "recovered staging target differs from the observed draft"
+                raise ValueError(message)
+            record = parse_release_json((final / "recovery/selection.json").read_bytes())
+            if (
+                not isinstance(record, dict)
+                or type(run := record.get("run")) is not int
+                or run <= 0
+                or not isinstance(artifact := record.get("artifact"), dict)
+                or type(identifier := artifact.get("id")) is not int
+                or identifier <= 0
+                or artifact.get("name") != f"recovered-draft-{run}-1"
+                or not isinstance(digest := artifact.get("digest"), str)
+                or not digest.startswith("sha256:")
+            ):
+                message = "invalid retained recovery selection"
+                raise ValueError(message)
+            return ("just", "release-stage-recovered", str(run), str(identifier), transfer_digest(digest[7:]), str(target.release_id), *context)
         stage_context = (context[0], "", context[1]) if context else ()
         return ("just", "release-stage", *stage_context)
     reviewed = (final / "reviewed.sha256").is_file()
@@ -874,7 +897,7 @@ def hosted_release_step(root: Path, final: Path, tag: str, commit: str, context:
     if preparation is None:
         return ("gh", "run", "list", "--repo", REPOSITORY, "--workflow", "prepare-release.yml", "--event", "push", "--branch", tag, "--commit", commit)
     run, completed, success = preparation
-    recovered = completed and (final / "recovery/target.json").is_file() and (final / "transfer.json").is_file()
+    recovered = completed and (final / "recovery/target.json").is_file() and (final / "recovery/selection.json").is_file()
     if not success and not recovered:
         return ("gh", "run", "view" if completed else "watch", str(run), "--repo", REPOSITORY)
     release = lookup_release(root, REPOSITORY, tag)
@@ -956,6 +979,21 @@ def report_release_step(root: Path, owner: Path, context: tuple[str, ...]) -> tu
     return ("just", "performance-doc", "--payload", settings.payload, "--manifest", settings.manifest)
 
 
+def missing_acquisition(owner: Path, pending: Path) -> str:
+    """Describe recovery after ruling out the checkpoint and retained raw evidence."""
+    if not owner.exists() and pending.is_dir():
+        entries = {path.name for path in pending.iterdir()}
+        if not entries:
+            command = shlex.join(("rmdir", str(pending)))
+            return f"empty acquisition reservation. Confirm no acquisition writer is active, then run {command} and retry the original fresh acquisition"
+        if entries == {"preparation.json"}:
+            return (
+                f"saved acquisition reservation {pending} has no checkpoint. Restore the original checkpoint if timing began. "
+                "If no writer is active and no measurements were retained, move the reservation intact to an unused backup path and retry the fresh acquisition"
+            )
+    return "original evidence or matching checkpoint is unavailable; restore the owner record before continuing"
+
+
 def release_status(root: Path, explicit: str, selection: str, checkpoint: str) -> None:
     """Recover release phase from the existing checkpoint, owner, refs and transfers."""
     tag, commit = release_tag(root), resolve_revision(root, "HEAD")
@@ -981,13 +1019,8 @@ def release_status(root: Path, explicit: str, selection: str, checkpoint: str) -
             next_command = ("just", "performance-resume", checkpoint)
             if explicit:
                 next_command += ("--owner-directory", str(owner))
-        elif not owner.exists() and pending.is_dir() and not any(pending.iterdir()):
-            command = shlex.join(("rmdir", str(pending)))
-            message = f"empty acquisition reservation. Confirm no acquisition writer is active, then run {command} and retry the original fresh acquisition"
-            raise ValueError(message)
         elif explicit or owner.exists() or pending.exists():
-            message = "original evidence or matching checkpoint is unavailable; restore the owner record before continuing"
-            raise ValueError(message)
+            raise ValueError(missing_acquisition(owner, pending))
         else:
             print("Prepare dependency evidence with just release-dependency-builds before starting.")
             next_command = ("just", "performance-release", "human", "300", checkpoint)

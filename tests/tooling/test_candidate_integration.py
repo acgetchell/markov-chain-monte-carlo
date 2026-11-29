@@ -495,6 +495,20 @@ def test_fresh_acquisition_can_retry_after_dependency_preflight_fails(acquired: 
             candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
         assert not owner.with_name(owner.name + ".pending").exists()
     assert len(calls) == 2
+    pending = owner.with_name(owner.name + ".pending")
+    real_unlink = Path.unlink
+
+    def fail_cleanup(path: Path, *, missing_ok: bool = False) -> None:
+        if path == pending / "preparation.json":
+            message = "reservation is read-only"
+            raise PermissionError(message)
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_cleanup)
+    with pytest.raises(ValueError, match="missing dependency evidence") as error:
+        candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+    assert any(str(pending) in note and "reservation is read-only" in note for note in error.value.__notes__)
+    assert (pending / "preparation.json").read_bytes() == original
 
 
 def test_capture_preserves_conflicting_scratch_preparation(acquired: tuple[Path, Path]) -> None:

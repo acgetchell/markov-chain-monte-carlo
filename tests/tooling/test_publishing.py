@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -262,10 +263,9 @@ def test_approved_build_and_upload_use_separate_pinned_containers() -> None:
     jobs = yaml.safe_load(WORKFLOW.read_bytes())["jobs"]
     steps = jobs["publish"]["steps"]
     assert all(not step.get("uses", "").startswith("$/") for step in steps)
-    assert "@sha256:" in jobs["publish"]["env"]["UPLOAD_IMAGE"]
     rust = tomllib.loads((REPO_ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
     assert jobs["publish"]["env"]["RUSTUP_TOOLCHAIN"] == rust
-    assert jobs["publish"]["env"]["UPLOAD_IMAGE"].startswith(f"rust:{rust}-bookworm@sha256:")
+    assert re.fullmatch(rf"rust:{re.escape(rust)}-bookworm@sha256:[0-9a-f]{{64}}", jobs["publish"]["env"]["UPLOAD_IMAGE"])
     recheck = steps[4]["run"]
     assert recheck.index("docker run") < recheck.index("just _registry-candidate /tmp --expected /approved/acceptance.json")
     assert recheck.count("src=$GITHUB_WORKSPACE,dst=/source,readonly") == 2

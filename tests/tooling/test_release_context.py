@@ -241,6 +241,11 @@ def test_stage_recovery_binds_the_reviewed_dispatch_to_the_original_draft(
         assert path.read_bytes() == serialize_release_target(ReleaseTarget(candidate.REPOSITORY, TAG, 42, SHA, TAG))
         assert candidate.recovered_target(final, TAG, SHA, recovery) == path
         if failure == "none":
+            monkeypatch.setattr(candidate, "workflow_run", lambda *_: (75, True, False))
+            draft = GitHubRelease(candidate.REPOSITORY, TAG, 42, draft=True, immutable=False, prerelease=False, assets=(), title=TAG)
+            monkeypatch.setattr(candidate, "lookup_release", lambda *_: draft)
+            context = (str(fixture["owner"]), "reviewed")
+            assert candidate.hosted_release_step(fixture["root"], final, TAG, SHA, context) == ("just", "release-stage-recovered", *recovery, *context)
             return
         original = (final / "recovery/selection.json").read_bytes()
         artifact.update(digest="sha256:" + "e" * 64)
@@ -519,7 +524,7 @@ def test_status_suggests_removing_only_an_empty_abandoned_reservation(owner_reco
 
     saved = pending / "preparation.json"
     saved.write_bytes(b"original preparation")
-    with pytest.raises(ValueError, match="restore the owner record"):
+    with pytest.raises(ValueError, match="move the reservation intact"):
         candidate.release_status(root, "", "reviewed", checkpoint)
     assert saved.read_bytes() == b"original preparation"
 

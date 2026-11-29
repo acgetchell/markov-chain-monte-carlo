@@ -43,13 +43,18 @@ DRAFT_WRITER_ENV = {
 }
 
 
+def bash_environment() -> dict[str, str]:
+    """Keep user Bash startup files and options out of recorded workflow steps."""
+    return {key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "SHELLOPTS", "BASHOPTS"}}
+
+
 def capture_uv_call(script: str, cwd: Path, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
     """Run the real shell step with a recorder that preserves empty and quoted arguments."""
     return run_command(
         "bash",
         ["--noprofile", "--norc", "-euc", "uv() { printf '%s\\0' \"$@\"; }\n" + script],
         cwd=cwd,
-        env={key: value for key, value in os.environ.items() if key not in {"BASH_ENV", "SHELLOPTS", "BASHOPTS"}} | environment,
+        env=bash_environment() | environment,
         check=False,
     )
 
@@ -443,7 +448,7 @@ def test_recovery_workflow_authenticates_original_state_without_creating_a_secon
     workflow = yaml.safe_load((ROOT / ".github/workflows/recover-release-draft.yml").read_bytes())
     script = next(step["run"] for step in workflow["jobs"]["recover"]["steps"] if "run" in step)
     # Capture the Python program actually supplied to the isolated interpreter.
-    source = run_command("bash", ["-euc", "uv() { cat; }\n" + script], cwd=recovered).stdout
+    source = run_command("bash", ["--noprofile", "--norc", "-euc", "uv() { cat; }\n" + script], cwd=recovered, env=bash_environment()).stdout
     program = recovered / "workflow.py"
     program.write_text(source, encoding="utf-8", newline="\n")
     runpy.run_path(str(program))
