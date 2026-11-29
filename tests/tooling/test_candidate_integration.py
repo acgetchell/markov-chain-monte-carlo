@@ -16,7 +16,15 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import tomli_w
-from research_repo_tools import common_measurement, criterion_inventory, dependency_provenance, measurement, performance_release, release_validation
+from research_repo_tools import (
+    common_measurement,
+    criterion_inventory,
+    dependency_provenance,
+    measurement,
+    performance_release,
+    release_publishing,
+    release_validation,
+)
 from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair
 from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive
 from research_repo_tools.cli import main as shared_main
@@ -267,7 +275,11 @@ def verify_series_attachment(root: Path, owner: Path, final: str, review: pytest
     payload = deterministic_json(transfer["data"])
     digest = hashlib.sha256(payload).hexdigest()
     assert fetch_staged_assets(tmp_path, payload, digest, review) == 0
-    verified = candidate.receive(root, tmp_path / "accepted-candidate", payload, digest, source=tmp_path / "incoming-candidate")
+    # The disposable benchmark checkout has no release notes or protected GitHub branch.
+    # Keep the actual checkout, release commit, configured checks, and acceptance verification.
+    review.setattr(release_publishing, "check_metadata", lambda *_: None)
+    review.setattr(release_publishing, "_protected_source", lambda *_: None)
+    verified = verify_draft_benchmark(root, tmp_path, payload, provider)
     assert verified.read_bytes() == accepted.read_bytes()
     assert list(verified.parent.iterdir()) == [verified]
 
@@ -285,7 +297,7 @@ def verify_series_attachment(root: Path, owner: Path, final: str, review: pytest
     tools.write_bytes(deterministic_json(CARGO_TOOLS))
     reviewed = candidate.ReviewedAcceptance(hashlib.sha256(accepted.read_bytes()).hexdigest(), reconstructed, tools, expected=accepted.read_bytes())
     published = tmp_path / "verified-for-cargo"
-    assert candidate.receive(root, published, payload, digest, source=reviewed).read_bytes() == accepted.read_bytes()
+    verify_registry_approval(root, published, payload, reviewed, provider)
     tools.write_bytes(deterministic_json(CARGO_TOOLS | {"rustc": "different toolchain"}))
     with pytest.raises(ValueError, match="Cargo reproduction bytes or tools differ"):
         candidate.receive(root, published, payload, digest, source=reviewed)
@@ -294,6 +306,35 @@ def verify_series_attachment(root: Path, owner: Path, final: str, review: pytest
     with pytest.raises(ValueError, match="transported candidate bytes differ"):
         candidate.receive(root, published, payload, digest, source=reviewed)
     assert (published / "acceptance.json").read_bytes() == accepted.read_bytes()
+
+
+def verify_draft_benchmark(root: Path, workspace: Path, transfer: bytes, provider: EvidenceProvider) -> Path:
+    """Require each independent SARIF analysis before retaining the benchmark acceptance."""
+    digest = hashlib.sha256(transfer).hexdigest()
+    destination, incoming = workspace / "accepted-candidate", workspace / "incoming-candidate"
+    for name in ("Clippy SARIF Analysis", "Repository Rule SARIF Analysis"):
+        check = next(item for item in provider.checks if item["name"] == name)
+        check["conclusion"] = "failure"
+        with pytest.raises(ValueError, match=name):
+            candidate.receive(root, destination, transfer, digest, source=incoming)
+        assert not destination.exists()
+        check["conclusion"] = "success"
+    return candidate.receive(root, destination, transfer, digest, source=incoming)
+
+
+def verify_registry_approval(root: Path, destination: Path, transfer: bytes, reviewed: candidate.ReviewedAcceptance, provider: EvidenceProvider) -> None:
+    """Exercise the first and protected approval passes against the original asset and attempt."""
+    digest = hashlib.sha256(transfer).hexdigest()
+    initial = replace(reviewed, expected=None)
+    for approval in (initial, reviewed):
+        assert candidate.receive(root, destination, transfer, digest, source=approval).read_bytes() == reviewed.expected
+    with pytest.raises(ValueError, match="differs from the immutable staging receipt"):
+        candidate.receive(root, destination, transfer, digest, source=replace(initial, sha256="f" * 64))
+    original_attempt = provider.run["run_attempt"]
+    provider.run["run_attempt"] += 1
+    with pytest.raises(ValueError, match="selected run or attempt changed"):
+        candidate.receive(root, destination, transfer, digest, source=initial)
+    provider.run["run_attempt"] = original_attempt
 
 
 def test_approved_series_initialization_then_counterbalanced_successor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

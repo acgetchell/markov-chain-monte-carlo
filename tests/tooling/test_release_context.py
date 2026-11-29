@@ -309,7 +309,7 @@ def test_automatic_receipt_selection_stops_without_output_on_invalid_evidence(re
     assert not (fixture["owner"] / "final" / SHA / "reviewed/preparation").exists()
 
 
-@pytest.mark.parametrize("failure", ["none", "missing-review", "changed-review", "mutable-release", "dispatch"])
+@pytest.mark.parametrize("failure", ["none", "missing-review", "changed-review", "different-acceptance", "mutable-release", "dispatch"])
 def test_registry_dispatch_sends_the_reviewed_snapshot_and_reports_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], failure: str
 ) -> None:
@@ -331,7 +331,7 @@ def test_registry_dispatch_sends_the_reviewed_snapshot_and_reports_the_run(
     digest = hashlib.sha256(original).hexdigest()
     candidate.freeze(final, {publication.name: original, "target.json": serialize_release_target(target), "reviewed.sha256": digest.encode()})
     if failure != "missing-review":
-        accepted.write_bytes(reviewed)
+        accepted.write_bytes(b"later acceptance" if failure == "different-acceptance" else reviewed)
     monkeypatch.setattr(candidate, "release_tag", lambda _root: TAG)
     monkeypatch.setattr(candidate, "resolve_revision", lambda *_args: SHA)
     verified: list[Path] = []
@@ -406,7 +406,7 @@ def assert_dispatch_outcome(root: Path, owner: Path, verified: list[Path], failu
             candidate.upload_dispatch(root, owner, "reviewed", TAG)
         assert verified == []
     else:
-        with pytest.raises(ValueError, match=r"native attempt changed|not immutable"):
+        with pytest.raises(ValueError, match=r"native attempt changed|not immutable|bytes differ from the staging receipt"):
             candidate.upload_dispatch(root, owner, "reviewed", TAG)
 
 

@@ -24,8 +24,12 @@ exists, confirm the acquisition process has stopped. Use the `rmdir` command
 printed by `release-status`, then retry with the original checkpoint and owner.
 If the reservation contains the preparation, inspect the original checkpoint
 location and restore its backup before resuming. If the process stopped before
-timing, confirm that no writer is active and no measurements exist, move the
-whole reservation to an unused backup path, and retry the original fresh acquisition.
+timing, confirm that no writer is active and no measurements exist. Move the
+whole reservation to an unused backup path. If the checkpoint directory was
+created before its `header.json` was written, preserve that directory, including
+any `.writer` lock, at a second unused backup path. Retry the original fresh
+acquisition once both original paths are clear. For a checkpoint with measured
+units, restore its matching header and resume it.
 RRT reuses complete suite pairs with their original measurement sessions and
 recollects an interrupted pair as a unit.
 

@@ -60,7 +60,7 @@ from research_repo_tools.release_assets import (
 from research_repo_tools.release_drafts import RECEIPT_SCHEMA
 from research_repo_tools.release_interfaces import load_evidence_policy
 from research_repo_tools.release_metadata import read_package_info
-from research_repo_tools.release_publishing import ReviewedRelease, check_reviewed_release
+from research_repo_tools.release_publishing import ReviewedRelease, check_release_source, check_reviewed_release
 from research_repo_tools.release_staging import receive_release_assets, stage_release_assets
 from research_repo_tools.release_validation import api, artifact_identity, download_artifact, parse_release_json, redact_release_diagnostic
 from research_repo_tools.report_inventory import report_configuration
@@ -1016,7 +1016,10 @@ def release_status(root: Path, explicit: str, selection: str, checkpoint: str) -
             next_command = recovery
         elif (root / checkpoint).exists():
             if not (root / checkpoint / "header.json").is_file() or not preparation_record(owner).is_file():
-                message = "restore the original preparation and matching checkpoint header before resuming"
+                message = (
+                    "restore the original preparation and matching checkpoint header before resuming. "
+                    "If timing never began, confirm no writer is active and preserve both the partial checkpoint and the reservation before a fresh retry"
+                )
                 raise ValueError(message)
             next_command = ("just", "performance-resume", checkpoint)
             if explicit:
@@ -1046,7 +1049,9 @@ def upload_dispatch(root: Path, owner: Path, selection: str, tag: str) -> None:
     final = final_directory(owner, commit, selection)
     transfer_bytes, digest, transfer = retained_transfer(final, tag, commit, reviewed=True)
     accepted = final / "acceptance.json"
-    expected = accepted.read_bytes()  # Missing review must never create a new selection.
+    if not accepted.is_file():
+        raise FileNotFoundError(accepted)
+    expected = transfer.check_file(final, accepted.name)
     if verify_existing(root, owner, selection, commit=commit).read_bytes() != expected:
         message = "reviewed acceptance changed before publication dispatch"
         raise ValueError(message)
@@ -1134,7 +1139,6 @@ def receive(root: Path, destination: Path, payload: bytes, digest: str, *, sourc
     """Verify the original scientific acquisition and the separately reviewed native evidence."""
     transfer = parse_transfer(payload, digest)
     require_dispatch(transfer.target, published=isinstance(source, ReviewedAcceptance))
-    check_release_dependencies(root)
     destination = owner_directory(root, "", destination)
     name = archive_name(transfer.target.tag)
 
@@ -1143,6 +1147,9 @@ def receive(root: Path, destination: Path, payload: bytes, digest: str, *, sourc
         reproduced_archive = None
         reproduced_tools = None
         if isinstance(source, ReviewedAcceptance):
+            if source.sha256 != transfer.assets["acceptance.json"][2]:
+                message = "reviewed acceptance digest differs from the immutable staging receipt"
+                raise ValueError(message)
             crate = crate_name(transfer.target.tag)
             if source.reproduced_archive.name != crate:
                 message = "reproduced Cargo archive must use the reviewed crate filename"
@@ -1156,6 +1163,7 @@ def receive(root: Path, destination: Path, payload: bytes, digest: str, *, sourc
                     download_release_asset(root, REPOSITORY, transfer.target.tag, asset, directory / asset, expected_sha256=sha256)
             check_published_transfer(root, transfer)
         else:
+            check_release_source(load_config(root=root), transfer.target.tag, commit=transfer.target.commit)
             for asset in transfer.assets:
                 (directory / asset).write_bytes(transfer.check_file(source, asset))
         policy = parse_candidate_policy((directory / "policy.json").read_bytes())
@@ -1175,8 +1183,7 @@ def receive(root: Path, destination: Path, payload: bytes, digest: str, *, sourc
             acquisition_sha256=acquisition_assertion_digest(policy),
             publication_receipt=deterministic_json(binding["publication"]),
             publication_sha256=transfer_digest(binding.get("publication_sha256")),
-            # A published release may use an independently reviewed newer native CI attempt.
-            expected=source.expected if isinstance(source, ReviewedAcceptance) else accepted,
+            expected=accepted,
             reproduced_archive=reproduced_archive,
             reproduced_tools=reproduced_tools,
         )
