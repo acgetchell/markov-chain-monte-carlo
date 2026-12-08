@@ -88,11 +88,11 @@ def retained_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[
     state["crate"] = crate
     state["manifest"] = release_evidence.create_evidence_manifest(POLICY, "0.5.2", COMMIT, 29, 1, read, archive=crate, tools=CARGO_TOOLS)
 
-    def download(repository_name: str, identity: dict[str, Any], directory: Path, names: tuple[str, ...], **limits: int) -> None:
+    def download(repository_name: str, identity: dict[str, Any], directory: Path, names: tuple[str, ...], **limits: int | None) -> None:
         assert repository_name == REPOSITORY
         assert identity["id"] == 41
         assert names == ("validation.json", "validation.sigstore.json", crate.name)
-        assert limits == {"max_bytes": release_evidence.MAX_BYTES, "max_expanded_bytes": release_evidence.MAX_BYTES}
+        assert limits == {"max_bytes": release_evidence.MAX_BYTES, "max_expanded_bytes": release_evidence.MAX_BYTES, "backup": None}
         directory.mkdir()
         (directory / names[0]).write_bytes(state["manifest"])
         (directory / names[1]).write_bytes(b"inert signature fixture")

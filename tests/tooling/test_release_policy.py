@@ -1,6 +1,7 @@
 """Tests for release metadata and version synchronization checks."""
 
 import re
+import shutil
 import tomllib
 from pathlib import Path
 
@@ -25,43 +26,48 @@ _GUIDES = (
 )
 
 
-def _write_project(root: Path) -> None:
-    """Exercise the actual release policy and metadata without synthetic mirrors."""
+@pytest.fixture(scope="module")
+def release_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Validate the common starting metadata before any case changes its copy."""
+    root = tmp_path_factory.mktemp("release-template")
     manifest = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     for name in ("Cargo.toml", *manifest["tool"]["research-repo-tools"]["release"]["required-files"]):
         destination = root / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes((ROOT / name).read_bytes())
     assert main(["--root", str(root), "release", "check", "--final-release"]) == 0
+    return root
 
 
-def test_configured_checker_requires_main_source_links(tmp_path: Path) -> None:
-    _write_project(tmp_path)
-    path = tmp_path / "README.md"
+@pytest.fixture
+def project(release_template: Path, tmp_path: Path) -> Path:
+    return shutil.copytree(release_template, tmp_path / "project")
+
+
+def test_configured_checker_requires_main_source_links(project: Path) -> None:
+    path = project / "README.md"
     before = path.read_text(encoding="utf-8")
     stale = before.replace("/blob/main/", f"/blob/v{_VERSION}/")
     assert stale != before
     path.write_text(stale, encoding="utf-8", newline="\n")
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 1
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 1
 
 
 @pytest.mark.parametrize(
     "replacement",
     [_VERSION, "0.0.0"],
 )
-def test_published_api_references_require_latest(tmp_path: Path, replacement: str) -> None:
-    _write_project(tmp_path)
-    readme = tmp_path / "README.md"
+def test_published_api_references_require_latest(project: Path, replacement: str) -> None:
+    readme = project / "README.md"
     before = readme.read_text(encoding="utf-8")
     stale = before.replace("docs.rs/markov-chain-monte-carlo/latest/", f"docs.rs/markov-chain-monte-carlo/{replacement}/", 1)
     assert stale != before
     readme.write_text(stale, encoding="utf-8", newline="\n")
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 1
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 1
 
 
-def test_release_update_preserves_links_and_advances_nested_package_version(tmp_path: Path) -> None:
-    _write_project(tmp_path)
-    readme = tmp_path / "README.md"
+def test_release_update_preserves_links_and_advances_nested_package_version(project: Path) -> None:
+    readme = project / "README.md"
     before = readme.read_text(encoding="utf-8")
     api_links = re.findall(r"https://docs\.rs/markov-chain-monte-carlo/[^/\s)]+/[^\s)]+", before)
     assert len(api_links) == 11
@@ -78,7 +84,7 @@ def test_release_update_preserves_links_and_advances_nested_package_version(tmp_
         assert image_links[1:] == ["https://raw.githubusercontent.com/acgetchell/markov-chain-monte-carlo/v0.5.2/docs/performance/v1/v0.5.2-vs-v0.5.1.svg"]
     for guide in _GUIDES:
         assert f"https://github.com/acgetchell/markov-chain-monte-carlo/blob/main/{guide}" in before
-    nested_lock = tmp_path / "benches/diagnostic_backends/Cargo.lock"
+    nested_lock = project / "benches/diagnostic_backends/Cargo.lock"
     nested_packages = tomllib.loads(nested_lock.read_text(encoding="utf-8"))["package"]
     major, minor, patch = _VERSION.split(".")
     next_version = f"{major}.{minor}.{int(patch) + 1}"
@@ -87,7 +93,7 @@ def test_release_update_preserves_links_and_advances_nested_package_version(tmp_
         main(
             [
                 "--root",
-                str(tmp_path),
+                str(project),
                 "release",
                 "update",
                 f"v{next_version}",
@@ -103,7 +109,7 @@ def test_release_update_preserves_links_and_advances_nested_package_version(tmp_
 
     after = readme.read_text(encoding="utf-8")
     assert re.findall(r"!\[[^\]]*\]\((https://raw\.githubusercontent\.com/[^)]+)\)", after) == image_links
-    assert tomllib.loads((tmp_path / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"] == next_version
+    assert tomllib.loads((project / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"] == next_version
     assert re.findall(r"https://docs\.rs/markov-chain-monte-carlo/[^/\s)]+/[^\s)]+", after) == api_links
     assert after == before
     assert tomllib.loads(nested_lock.read_text(encoding="utf-8"))["package"] == [
@@ -111,50 +117,46 @@ def test_release_update_preserves_links_and_advances_nested_package_version(tmp_
     ]
 
 
-def test_nested_benchmark_lockfile_requires_current_package_version(tmp_path: Path) -> None:
-    _write_project(tmp_path)
-    lockfile = tmp_path / "benches/diagnostic_backends/Cargo.lock"
+def test_nested_benchmark_lockfile_requires_current_package_version(project: Path) -> None:
+    lockfile = project / "benches/diagnostic_backends/Cargo.lock"
     before = lockfile.read_text(encoding="utf-8")
     stale = before.replace(f'name = "markov-chain-monte-carlo"\nversion = "{_VERSION}"', 'name = "markov-chain-monte-carlo"\nversion = "0.0.0"')
     assert stale != before
     lockfile.write_text(stale, encoding="utf-8", newline="\n")
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 1
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 1
 
 
-def test_consistent_but_wrong_concept_doi_is_rejected(tmp_path: Path) -> None:
-    _write_project(tmp_path)
+def test_consistent_but_wrong_concept_doi_is_rejected(project: Path) -> None:
     for name in ("CITATION.cff", "README.md", "REFERENCES.md"):
-        path = tmp_path / name
+        path = project / name
         path.write_text(path.read_text(encoding="utf-8").replace(_DOI, "10.5281/zenodo.12345"), encoding="utf-8", newline="\n")
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 1
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 1
 
 
 @pytest.mark.parametrize(("guide", "reference"), [*((guide, f"v{_VERSION}") for guide in _GUIDES), (_GUIDES[0], "a" * 40)])
-def test_active_guides_require_main(tmp_path: Path, guide: str, reference: str) -> None:
-    _write_project(tmp_path)
-    readme = tmp_path / "README.md"
+def test_active_guides_require_main(project: Path, guide: str, reference: str) -> None:
+    readme = project / "README.md"
     before = readme.read_text(encoding="utf-8")
     stale = before.replace(f"/blob/main/{guide}", f"/blob/{reference}/{guide}")
     assert stale != before
     readme.write_text(stale, encoding="utf-8", newline="\n")
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 1
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 1
 
 
-def test_historical_evidence_and_changelog_archives_are_preserved(tmp_path: Path) -> None:
-    _write_project(tmp_path)
+def test_historical_evidence_and_changelog_archives_are_preserved(project: Path) -> None:
     for folder in ("docs/performance/v1", "docs/archives/changelog", "tests/fixtures"):
-        directory = tmp_path / folder
+        directory = project / folder
         directory.mkdir(parents=True)
         (directory / "old.md").write_text(
             'markov-chain-monte-carlo = "0.1.0"\njust performance-release v0.1.0 v0.0.9\n',
             encoding="utf-8",
             newline="\n",
         )
-    readme = tmp_path / "README.md"
+    readme = project / "README.md"
     readme.write_text(
         readme.read_text(encoding="utf-8")
         + "[evidence](https://github.com/acgetchell/markov-chain-monte-carlo/blob/v1.0.0/docs/performance/v1/v1.0.0-vs-v0.9.0.md)\n",
         encoding="utf-8",
         newline="\n",
     )
-    assert main(["--root", str(tmp_path), "release", "check", "--final-release"]) == 0
+    assert main(["--root", str(project), "release", "check", "--final-release"]) == 0

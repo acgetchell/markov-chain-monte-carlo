@@ -1,6 +1,6 @@
 # Developing in Rust
 
-This repository is a single Rust library crate using Rust 1.100.0 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
+This repository is a single Rust library crate using Rust 1.100.1 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
 
 ## Core Commands
 
@@ -180,16 +180,36 @@ default `origin/main` is checked against the live remote before review. If the l
 `git fetch origin`; a failed remote lookup also stops review. Explicit local bases such as `main` skip this remote check. The recipes do not fetch or change
 Git state.
 
-Both recipes invoke the published `research-repo-tools==0.3.3` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
+Both recipes invoke the published `research-repo-tools==0.3.6` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
-The shared package owns process-stub tests for review behavior; no live review is part of migration validation.
+The shared package owns the provider protocol and its process-stub tests.
 
 CodeRabbit's general review excludes deliberate Semgrep fixtures and disables the docstring-percentage pre-merge check. Repository-owned Ruff, Ty and
 Semgrep fixture validation remain blocking in the canonical local and CI gates.
 
-The review path filters also exclude the generated raw payload at `docs/performance/runs/runs/<run-id>/run.json`. Release preflight verifies those
-bytes against the independent acquisition record. Keep workload definitions, benchmark reports, evidence manifests and README changes in review.
+### Reviewing a release benchmark payload
+
+Before acquiring release timings, record that offline release preflight will verify the raw Criterion payload for this acquisition and that local
+branch review will cover every other changed file. Keep the complete preparation commit and acquisition handoff for all release checks.
+
+1. Run `just release-preflight` on the clean preparation commit. Check the acquisition and publication digests against the independent handoff.
+   Read the archive and identity from its verified `publication.json`. Together they identify one eligible path,
+   `docs/performance/runs/runs/<identity>/run.json`.
+2. Record the preparation SHA, PR base ref and tip, and unique merge base. In a disposable review worktree at the merge base, stage the preparation
+   tree, then restore that one raw path to its base state. Review the staged diff. Every other path must match the preparation commit in content
+   and mode, including sibling `evidence.json`, indexes, figures, reports, README, benchmark sources, and interpretation.
+   Use the [RRT 0.3.6 staged comparison commands][rrt-payload-review].
+3. Follow the [push gate's helper invocation][payload-helper] to run `just review "$base_ref"` in the staged review worktree. The installed
+   `pr-push-gate/scripts/benchmark_review.py` writes a success receipt to stdout and the review log to stderr. Save them as `receipt.json` and
+   `review.log` in a fresh evidence directory outside both worktrees. Retain the preparation SHA, base ref, tip and merge base, excluded path,
+   preflight result, trusted digests and terminal review record. Require a fresh completion listing every staged sibling and zero skipped files.
+   A skipped sibling blocks the push. Use full branch review when the comparison is unavailable. Run security, CI and scientific checks on the full preparation.
+
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[payload-helper]: https://github.com/acgetchell/dotfiles/blob/c5696b91e710f133b24f0dc9c57908a47867f1fe/agents/.agents/skills/pr-push-gate/references/benchmark-review.md
+
+### CodeRabbit CLI
 
 Install the [CodeRabbit CLI](https://docs.coderabbit.ai/cli) separately and authenticate with `coderabbit auth login` before the first review. It is an
 external prerequisite, outside `just setup` and `just update`. The recipes use `--agent` for structured findings; their flags were verified against
@@ -201,10 +221,10 @@ completion status, valid fixes, and skipped findings with brief reasons.
 If the provider skips files, RRT reports the count and any paths and reasons the provider supplied.
 An incomplete review blocks the push even with zero findings.
 
-## Rust 1.100.0 Baseline
+## Rust 1.100.1 Baseline
 
-The MSRV, contributor/CI toolchain, Clippy baseline, and independent diagnostic-backend workspace use Rust 1.100.0. This upgrade follows the official
-[release announcement](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/). No new language or library APIs are adopted in this tooling update; the
+The MSRV, contributor/CI toolchain, Clippy baseline, and independent diagnostic-backend workspace use Rust 1.100.1. This upgrade follows the official
+[release announcement](https://github.com/rust-lang/rust/releases/tag/1.100.1). No new language or library APIs are adopted in this tooling update; the
 scientific arithmetic policy and earlier feature decisions remain in effect. The full validation gate covers the compiler, Clippy, rustfmt, rustdoc,
 tests, examples, and benchmark compilation on the local validation platform.
 
@@ -286,9 +306,9 @@ valid reports are uploaded. RRT owns batching, report validation, stale-report r
 - For routine maintenance, `just update` and `just update-python-dependencies` can adopt a newer RRT release compatible with the current Python
   requirements. The updater advances the exact pins and source selection together. Use the standalone recipes when the Python baseline changes.
 
-After either path, align the exact package pin and resolution cutoff in the isolated Just recipes and in `ci.yml`, `prepare-release.yml`, and
-`release-benchmarks.yml`. Choose a cutoff after the uploads needed for the isolated resolution. uv selects a compatible Python from the package's
-runtime requirement. Update `dependabot-auto-merge.yml` to use the reviewed release commit for the reusable workflow.
+After either path, align the isolated native CI signer pin and resolution cutoff in `ci.yml`. Choose a cutoff after the required uploads.
+The release controller and hosted workflow runtime use the project lock. Update `dependabot-auto-merge.yml` to use the reviewed release commit
+for the reusable workflow.
 
 ### Clean managed tools
 
@@ -316,7 +336,7 @@ build directories and requires matching default and all-feature archive bytes.
 The producer retains the matching crate and its archive manifest. The signer
 waits for all jobs, authenticates the exact handoff artifact, and signs the
 manifest without checking out consumer code.
-See [release evidence](../RELEASING.md#2-verify-the-final-release-commit) for exact-source,
+See [release evidence](../RELEASING.md#23-accept-the-signed-evidence) for exact-source,
 approval and rerun behavior.
 
 ## Coupled GitHub Actions pins

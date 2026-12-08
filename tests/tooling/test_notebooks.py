@@ -307,13 +307,12 @@ for row in ess_rows:
         assert expected_error in execution_report["error"]["message"]
 
 
-@pytest.mark.parametrize("change", ["boolean_schema", "boolean_chain", "duplicate_observable", "overflow_elapsed", "overflow_tau", "missing_observables"])
-def test_invalid_timing_preserves_existing_analysis_outputs(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
-    notebook = project.root / "notebooks/ising_trace_analysis.ipynb"
+def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     trace_path = tmp_path / "trace.csv"
+    constant_magnetization = change in {"missing_constant_observable", "legacy_tau_for_constant"}
     trace_path.write_text(
         "chain_id,step,accepted,proposed,log_prob,energy,magnetization\n"
-        + "".join(f"{chain},{step},true,true,0,{step},{step}\n" for chain in range(2) for step in range(1, 5)),
+        + "".join(f"{chain},{step},true,true,0,{step},{0 if constant_magnetization else step}\n" for chain in range(2) for step in range(1, 5)),
         encoding="utf-8",
         newline="\n",
     )
@@ -326,7 +325,7 @@ def test_invalid_timing_preserves_existing_analysis_outputs(project: NotebookPro
                 "samples": 4,
                 "recording_interval_steps": 1,
                 "elapsed_seconds": 0.5,
-                "observables": [{"observable": name, "tau": 1.5} for name in ("energy", "magnetization")],
+                "observables": [{"observable": "energy", "tau": 1.5}, {"observable": "magnetization", "tau": None if constant_magnetization else 1.5}],
             }
             for chain in range(2)
         ],
@@ -342,22 +341,65 @@ def test_invalid_timing_preserves_existing_analysis_outputs(project: NotebookPro
         item["elapsed_seconds"] = 10**1000
     elif change == "overflow_tau":
         item["observables"][0]["tau"] = 10**1000
-    else:
+    elif change == "unavailable_with_tau":
+        item["observables"][0]["status"] = "unavailable"
+    elif change == "unknown_status":
+        item["observables"][0]["status"] = "pending"
+    elif change == "missing_observables":
         del item["observables"]
+    elif change == "missing_constant_observable":
+        item["observables"].pop()
+    elif change == "legacy_tau_for_constant":
+        item["observables"][1]["tau"] = 1.5
+    else:
+        pytest.fail(f"Unknown timing case: {change}")
     report_path = tmp_path / "diagnostics.json"
     report_path.write_text(json.dumps(report), encoding="utf-8", newline="\n")
+    monkeypatch.setenv("MCMC_TRACE_PATH", str(trace_path))
+    monkeypatch.setenv("MCMC_DIAGNOSTICS_PATH", str(report_path))
+    monkeypatch.setenv("MCMC_NOTEBOOK_OUTPUT_DIR", str(tmp_path / "figures"))
+
+
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ("boolean_schema", "Unsupported diagnostics schema"),
+        ("boolean_chain", "Timing metadata requires integer chain IDs"),
+        ("duplicate_observable", "Timing diagnostics require unique observable names"),
+        ("overflow_elapsed", "Elapsed seconds must be a finite nonnegative number"),
+        ("overflow_tau", "Timing diagnostics do not match this observable analysis"),
+        ("unavailable_with_tau", "Timing diagnostics do not match this observable analysis"),
+        ("unknown_status", "Timing diagnostics do not match this observable analysis"),
+        ("missing_observables", "Timing diagnostics require named observables"),
+        ("missing_constant_observable", "Timing diagnostics are missing an analyzed observable"),
+        ("legacy_tau_for_constant", "Inconsistent observable status or tau"),
+    ],
+)
+def test_timing_cell_rejects_invalid_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, diagnostic: str) -> None:
+    configure_invalid_timing(tmp_path, monkeypatch, change)
+    notebook = REPO_ROOT / "notebooks/ising_trace_analysis.ipynb"
+    source = {cell["id"]: "".join(cell["source"]) for cell in json.loads(notebook.read_bytes())["cells"]}
+    namespace: dict[str, Any] = {}
+    for cell_id in ("load-and-validate-trace", "scalar-autocorrelation-estimators", "analyze-autocorrelation-by-chain"):
+        exec(compile(source[cell_id], cell_id, "exec"), namespace)  # noqa: S102 - analyze the real trace with the checked-in cells.
+    cell_id = "compute-effective-sample-sizes"
+    with pytest.raises(ValueError, match=diagnostic):
+        exec(compile(source[cell_id], cell_id, "exec"), namespace)  # noqa: S102 - exercise the checked-in timing validation.
+
+
+def test_invalid_timing_preserves_existing_analysis_outputs(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    configure_invalid_timing(tmp_path, monkeypatch, "overflow_tau")
+    notebook = project.root / "notebooks/ising_trace_analysis.ipynb"
     output = tmp_path / "figures"
     output.mkdir()
     retained = {name: f"existing {name}\r\n".encode() for name in ("ising_energy_trace.png", "ising_ess_summary.csv", "ising_rhat_summary.csv")}
     for name, contents in retained.items():
         (output / name).write_bytes(contents)
-    monkeypatch.setenv("MCMC_TRACE_PATH", str(trace_path))
-    monkeypatch.setenv("MCMC_DIAGNOSTICS_PATH", str(report_path))
-    monkeypatch.setenv("MCMC_NOTEBOOK_OUTPUT_DIR", str(output))
     execution = project.execute(notebook)
     assert execution.returncode == 1
     assert execution.report["failed_cell"]["id"] == "compute-effective-sample-sizes"
     assert "ValueError" in execution.report["error"]["message"]
+    assert "Timing diagnostics do not match this observable analysis" in execution.report["error"]["message"]
     assert {path.name: path.read_bytes() for path in output.iterdir()} == retained
 
 
@@ -509,7 +551,15 @@ def test_rank_notebook_preserves_missing_values_and_matching_evidence(project: N
     notebook = project.root / "notebooks/diagnostic_plots.ipynb"
     report_path = tmp_path / "source.json"
     # CRLF input must survive the evidence copy byte-for-byte on every platform.
-    report_bytes = json.dumps(plot_report(), indent=2, allow_nan=False).replace("\n", "\r\n").encode("utf-8")
+    report = plot_report()
+    full = report["runs"][0]["prefixes"][-1]
+    unavailable = {"status": "unavailable", "value": None, "reason": "insufficient_blocks"}
+    for chain in full["single_chain"]:
+        chain["blocked_mean_error"]["levels"].append({"block_size": 16, "block_count": 1, "used_draws": 16, "standard_error": unavailable})
+    full["rhat"]["folded"] = {"status": "unavailable", "value": None, "reason": "constant_samples"}
+    full["rhat"]["combined"] = {"status": "unavailable", "value": None, "reason": "component_unavailable"}
+    full["quantiles"][0]["mcse"] = {"status": "unavailable", "value": None, "reason": "CollapsedQuantileInterval"}
+    report_bytes = json.dumps(report, indent=2, allow_nan=False).replace("\n", "\r\n").encode("utf-8")
     report_path.write_bytes(report_bytes)
     output = tmp_path / "figures"
     monkeypatch.setenv("MCMC_DIAGNOSTICS_PATH", str(report_path))
@@ -540,7 +590,20 @@ def test_rank_notebook_preserves_missing_values_and_matching_evidence(project: N
         assert math.fsum(float(row["proportion"]) for row in bins if row["chain_id"] == chain) == pytest.approx(1.0)
     with (output / "blocked_errors.csv").open(encoding="utf-8", newline="") as stream:
         blocks = list(csv.DictReader(stream))
-    assert all(float(row["standard_error"]) == 0.0 and row["status"] == "estimated" for row in blocks)
+    assert len(blocks) == 4
+    for row in blocks:
+        if row["block_count"] == "1":
+            assert (row["standard_error"], row["status"], row["reason"]) == ("", "unavailable", "insufficient_blocks")
+        else:
+            assert (int(row["block_count"]), float(row["standard_error"]), row["status"]) == (15, 0.0, "estimated")
+    with (output / "summary.csv").open(encoding="utf-8", newline="") as stream:
+        summary = {row["metric"]: row for row in csv.DictReader(stream)}
+    for metric, reason in (
+        ("rhat_folded", "constant_samples"),
+        ("rhat_combined", "component_unavailable"),
+        ("quantile_mcse_p0.05", "CollapsedQuantileInterval"),
+    ):
+        assert (summary[metric]["value"], summary[metric]["status"], summary[metric]["reason"]) == ("", "unavailable", reason)
 
 
 def test_rank_notebook_renders_short_prefix_cadence_and_unavailable_chains(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -650,7 +713,14 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
                         "samples": len(steps),
                         "recording_interval_steps": recording_interval,
                         "elapsed_seconds": 0.5,
-                        "observables": [{"observable": name, "tau": 1.5} for name in ("energy", "magnetization")],
+                        "observables": [
+                            {"observable": "energy", "tau": 1.5 if len(steps) > 1 else None},
+                            {
+                                "observable": "magnetization",
+                                "status": "estimated" if len(steps) > 1 else "unavailable",
+                                "tau": 1.5 if len(steps) > 1 else None,
+                            },
+                        ],
                     }
                     for chain in range(2)
                 ],
@@ -796,8 +866,12 @@ def test_rank_notebook_rejects_noninteger_report_schema(validate_plot_report: Ca
             "status": "estimated",
             "levels": [{"block_size": 2, "block_count": 3, "used_draws": 1, "standard_error": {"status": "estimated", "value": 0.0}}],
         },
+        {
+            "status": "estimated",
+            "levels": [{"block_size": 4, "block_count": 1, "used_draws": 4, "standard_error": {"status": "estimated", "value": 0.0}}],
+        },
     ],
-    ids=["missing-levels", "inconsistent-draw-count"],
+    ids=["missing-levels", "inconsistent-draw-count", "single-block-estimate"],
 )
 def test_rank_notebook_rejects_invalid_block_levels(
     validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, blocked: dict[str, Any]
@@ -808,6 +882,25 @@ def test_rank_notebook_rejects_invalid_block_levels(
     with pytest.raises(ValueError, match="Invalid blocked error availability or draw counts"):
         validate_plot_report(report, output)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("change", ["folded", "quantiles", "duplicate_probability", "missing_mcse"])
+def test_rank_notebook_requires_complete_summary_metrics(validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, change: str) -> None:
+    report = plot_report()
+    full = report["runs"][0]["prefixes"][-1]
+    if change == "folded":
+        del full["rhat"]["folded"]
+    elif change == "quantiles":
+        full["quantiles"].clear()
+    elif change == "duplicate_probability":
+        full["quantiles"][0]["probability"] = 0.5
+    else:
+        del full["quantiles"][0]["mcse"]
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match=r"R-hat components|quantile MCSE"):
+        validate_plot_report(report, output)
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
 
 
 @pytest.mark.parametrize(

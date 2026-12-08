@@ -26,19 +26,11 @@ FIXTURES = Path(__file__).resolve().parent
 ESS = runpy.run_path(str(FIXTURES / "generate_ess.py"))
 CASE_NAMES = ("independent", "positive_correlation", "location_disagreement", "scale_disagreement", "counts")
 PREFIXES = (7, 16, 31)
-REFERENCE = {
+VERSIONS = {
     "python": "3.13.7",
     "arviz": "0.22.0",
     "numpy": "2.2.6",
     "scipy": "1.16.2",
-    "rank_source": "https://docs.scipy.org/doc/scipy-1.16.2/reference/generated/scipy.stats.rankdata.html",
-    "ess_source": "https://github.com/arviz-devs/arviz/blob/v0.22.0/arviz/stats/diagnostics.py",
-    "source_fixture": "ess.json",
-    "source_sha256": hashlib.sha256((FIXTURES / "ess.json").read_bytes()).hexdigest(),
-    "rank_method": "average_all_original_prefix_draws",
-    "relative_tolerance": 2e-11,
-    "absolute_tolerance": 2e-13,
-    "command": "uv run --script tests/fixtures/generate_diagnostic_plots.py --emit",
 }
 
 
@@ -82,7 +74,7 @@ def parse_estimate(raw: object, context: str) -> _Estimated | _Unavailable:
 
 def reference(chains: list[list[float]]) -> dict[str, Any]:
     """Compute SciPy ranks, ArviZ estimates and the order statistics bounding each available quantile MCSE."""
-    from scipy.stats import beta, rankdata  # ty: ignore[unresolved-import]  # noqa: PLC0415 - isolated pinned oracle.
+    from scipy.stats import beta, rankdata  # ty: ignore[import-not-found]  # noqa: PLC0415 - isolated pinned oracle.
 
     draws = np.asarray(chains, dtype=np.float64)
     estimates = ESS["references"](chains)
@@ -108,7 +100,9 @@ def reference(chains: list[list[float]]) -> dict[str, Any]:
 
 def fixture() -> dict[str, Any]:
     """Reuse retained exact inputs; independently rerank and recompute each prefix."""
-    source = ESS["parse_fixture"](json.loads((FIXTURES / "ess.json").read_bytes()))
+    source_path = FIXTURES / "ess.json"
+    source_bytes = source_path.read_bytes()
+    source = ESS["parse_fixture"](json.loads(source_bytes))
     selected = tuple((name, next(case.chains for case in source if case.name == name)) for name in CASE_NAMES)
     minimum_draws = max(PREFIXES)
     for name, chains in selected:
@@ -123,7 +117,18 @@ def fixture() -> dict[str, Any]:
                 "prefixes": [{"draws_per_chain": length, **reference([list(chain[:length]) for chain in original])} for length in PREFIXES],
             }
         )
-    return {"reference": REFERENCE, "cases": cases}
+    provenance = {
+        **VERSIONS,
+        "rank_source": "https://docs.scipy.org/doc/scipy-1.16.2/reference/generated/scipy.stats.rankdata.html",
+        "ess_source": "https://github.com/arviz-devs/arviz/blob/v0.22.0/arviz/stats/diagnostics.py",
+        "source_fixture": source_path.name,
+        "source_sha256": hashlib.sha256(source_bytes).hexdigest(),
+        "rank_method": "average_all_original_prefix_draws",
+        "relative_tolerance": 2e-11,
+        "absolute_tolerance": 2e-13,
+        "command": "uv run --script tests/fixtures/generate_diagnostic_plots.py --emit",
+    }
+    return {"reference": provenance, "cases": cases}
 
 
 def check_number(actual: object, expected: float | None, label: str) -> None:
@@ -196,7 +201,7 @@ def verify_report_inventory(report: dict[str, Any]) -> None:
         "split_convention": "first_and_last_floor_N_over_2",
         "quantile_convention": "linear_type_7_all_original_prefix_draws",
     }
-    if any(report.get(key) != value for key, value in conventions.items()):
+    if type(report.get("schema_version")) is not int or any(report.get(key) != value for key, value in conventions.items()):
         message = "Unsupported plot report schema or conventions"
         raise ValueError(message)
     lengths = report.get("prefixes")
@@ -304,7 +309,7 @@ def verify_report_file(path: Path) -> None:
 
 def main() -> None:
     """Check exact oracle versions before verifying or emitting evidence."""
-    if platform.python_version() != REFERENCE["python"] or any(version(name) != REFERENCE[name] for name in ("arviz", "numpy", "scipy")):
+    if platform.python_version() != VERSIONS["python"] or any(version(name) != VERSIONS[name] for name in ("arviz", "numpy", "scipy")):
         message = "Plot oracle requires Python 3.13.7, ArviZ 0.22.0, NumPy 2.2.6, SciPy 1.16.2"
         raise ValueError(message)
     if sys.argv[1:] == ["--emit"]:

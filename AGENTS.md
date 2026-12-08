@@ -101,7 +101,7 @@ changing numerical semantics, or changing acceptance/error behavior.
 
 ### Rust
 
-- The current MSRV and pinned contributor/CI toolchain are Rust 1.100.0. Keep `Cargo.toml`, `rust-toolchain.toml`, and `clippy.toml` aligned when that baseline
+- The current MSRV and pinned contributor/CI toolchain are Rust 1.100.1. Keep `Cargo.toml`, `rust-toolchain.toml`, and `clippy.toml` aligned when that baseline
   changes deliberately.
 - Prefer borrowed APIs by default: take references (`&T`, `&mut T`, `&[T]`) as arguments and return borrowed views (`&T`, `&[T]`) when possible. Only take
   ownership or return `Vec`/allocated data when required.
@@ -116,7 +116,7 @@ changing numerical semantics, or changing acceptance/error behavior.
 
 ### Python Tooling
 
-- Use the exact published `research-repo-tools==0.3.3` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
+- Use the exact published `research-repo-tools==0.3.6` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
   belong upstream. Keep MCMC workload policy in `tooling/` and consumer checks in `tests/tooling/`.
   The shared changelog CLI owns prepared citation-date selection through `changelog.date-source = "citation"`.
 - The immutable v0.5.2 tag preserves the
@@ -186,7 +186,7 @@ just test-all         # Broad release Rust tests + doc + Python tooling tests
 just examples         # Run all examples
 just release-version-check # Validate final current metadata and generated notes
 just release-package # Verify clean default and all-feature packages without uploading
-just release-preflight COMMIT # Check the clean preparation commit against the original acquisition before merge
+just release-preflight # Check the clean preparation commit against the original acquisition before merge
 just release-evidence # Verify exact-source signed main CI evidence before tagging
 just release-benchmarks TAG # Dispatch benchmarks using the exact tag workflow
 just release-publish TAG # Publish the reviewed GitHub draft (maintainer)

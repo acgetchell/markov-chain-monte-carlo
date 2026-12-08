@@ -71,10 +71,10 @@ Update the tree whenever tracked paths or the generated layout change.
 │       ├── osv.yml
 │       ├── prepare-release.yml
 │       ├── publish-crates.yml
-│       ├── recover-release-draft.yml
 │       ├── release-benchmarks.yml
 │       ├── rust-clippy.yml
 │       ├── semgrep-sarif.yml
+│       ├── verify-release.yml
 │       └── zizmor.yml
 ├── .gitignore
 ├── .gitleaks.toml
@@ -115,6 +115,7 @@ Update the tree whenever tracked paths or the generated layout change.
 ├── docs/
 │   ├── ANALYZING_CHAINS.md
 │   ├── BENCHMARKING.md
+│   ├── RECOVERING_RELEASES.md
 │   ├── RELEASING.md
 │   ├── VALIDATING_PROPOSALS.md
 │   ├── archives/
@@ -224,7 +225,6 @@ Update the tree whenever tracked paths or the generated layout change.
 │   │   ├── test_actions.py
 │   │   ├── test_benchmark_contracts.py
 │   │   ├── test_candidate_integration.py
-│   │   ├── test_candidate_transfer.py
 │   │   ├── test_commands.py
 │   │   ├── test_ess_fixture.py
 │   │   ├── test_notebooks.py
@@ -232,7 +232,6 @@ Update the tree whenever tracked paths or the generated layout change.
 │   │   ├── test_publishing.py
 │   │   ├── test_release_acquisition.py
 │   │   ├── test_release_changelog.py
-│   │   ├── test_release_context.py
 │   │   ├── test_release_evidence.py
 │   │   ├── test_release_flow.py
 │   │   ├── test_release_policy.py
@@ -272,8 +271,8 @@ Update the tree whenever tracked paths or the generated layout change.
 │   ├── performance-release-interpretation.md
 │   ├── performance-release.toml
 │   ├── performance-report.toml
-│   ├── release_candidate.py
-│   └── release-evidence.toml
+│   ├── release-evidence.toml
+│   └── release-workflow.toml
 ├── ty.toml
 ├── typos.toml
 └── uv.lock
@@ -295,8 +294,7 @@ Update the tree whenever tracked paths or the generated layout change.
 - `docs/assets/` — tracked images and other documentation media referenced from README or topic guides.
   Regenerate the analysis guide's rank and ESS figures with `just diagnostic-plots-figures`, and the Ising figure with `just notebook-ising-figure`.
 - `tooling/` — declarative stepping inventories, compatibility policy, example output contracts, shared report paths, and scientific prose.
-  `release_candidate.py` preserves acquisition recovery, records the maintainer's evidence selection, and checks published assets against the reviewed receipt.
-  Published RRT owns acquisition, evidence verification, archive handling, staging and draft publication.
+  `release-workflow.toml` selects the signed native evidence, draft receipt, original Criterion archive and protected registry workflow for RRT.
   `draft-receipt.toml` declares the exact authenticated draft producer/writer jobs and steps.
   `performance-publication.toml` selects the reviewed README workloads, and `performance-release.toml` binds publication to the prepared release pair.
   Semgrep's dependency pin, compatibility overrides, and lockfile belong to the root Python environment.

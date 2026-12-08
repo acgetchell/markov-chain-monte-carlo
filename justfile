@@ -8,8 +8,7 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Prepare native source receipts and registry inputs before release provenance checks.
 release-dependency-builds:
     uv sync --locked --group dev
-    uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked
-    uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- cargo fetch --locked --manifest-path benches/diagnostic_backends/Cargo.toml
+    uv run --locked --no-sync research-repo-tools release cargo-fetch
     uv run --locked --no-sync research-repo-tools toolchain run --tool cargo -- research-repo-tools release dependency-builds
 
 # Authenticate declared registry graphs and this machine's installed dependency bytes.
@@ -23,7 +22,12 @@ dependency-source name *args:
 
 rrt := "uv run --locked --group dev research-repo-tools"
 _run := rrt + " toolchain run --"
-release_rrt := "uv run --no-config --no-project --isolated --managed-python --exclude-newer 2026-11-27T20:53:45Z --with research-repo-tools==0.3.3 python -I -m research_repo_tools"
+# Keep the locked verifier outside the checkout at the same path across staging retries.
+release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
+release_run := "just --justfile " + quote(justfile()) + " release-run --exec-uv "
+release_controller := release_run + quote(release_environment) + " run --locked --active --only-group tooling --no-build --no-python-downloads --cache-dir ../release-handoffs/.uv-cache python -I -m research_repo_tools"
+release_uv := release_run + "''"
+release_tooling := if path_exists("Cargo.toml") == "true" { "toolchain run --tool cargo -- research-repo-tools " } else { "" }
 actions_inputs := quote(".github/workflows") + " " + quote(".github/actions/setup-toolchain/action.yml")
 
 # Validate coupled Actions pins without network access or environment sync.
@@ -417,41 +421,18 @@ performance-readme *args: sync
 [group('benchmarks and performance')]
 [positional-arguments]
 performance-prepare *args: sync
-    uv run --locked --group dev research-repo-tools performance prepare tooling/performance-release.toml "$@"
+    {{ _run }} research-repo-tools performance prepare tooling/performance-release.toml "$@"
 
-# Acquire once under the original external owner; resume uses the same checkpoint.
-[arg('owner', long='owner-directory')]
-[group('benchmarks and performance')]
-performance-release progress="human" cadence="300" checkpoint="target/bench-reports/release-checkpoint" mode="fresh" owner="": sync
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p target/bench-reports/release-signal
-    started=$(date +%s)
-    trap 'status=$?; elapsed=$(($(date +%s) - started)); printf "performance-release: %s seconds; exit %s\n" "$elapsed" "$status" | tee target/bench-reports/release-signal/runtime.txt' EXIT
-    args=(--checkpoint {{ quote(checkpoint) }}{{ if owner == "" { "" } else { " --owner-directory " + quote(owner) } }})
-    case {{ quote(mode) }} in
-        fresh)
-            if [[ -e {{ quote(checkpoint) }} ]]; then
-                echo "Checkpoint exists; use performance-resume or select a new checkpoint." >&2
-                exit 2
-            fi
-            {{ _run }} research-repo-tools performance prepare tooling/performance-release.toml --fetch-tags --allow-git-mutations --release-intent
-            ;;
-        resume) args+=(--resume) ;;
-        *) echo "mode must be fresh or resume" >&2; exit 2 ;;
-    esac
-    {{ _run }} python -I tooling/release_candidate.py acquire --progress {{ quote(progress) }} --progress-cadence {{ quote(cadence) }} "${args[@]}"
-
-# Resume eligible missing work without repeating complete suite pairs.
-[arg('owner', long='owner-directory')]
-[group('benchmarks and performance')]
-performance-resume checkpoint="target/bench-reports/release-checkpoint" progress="human" cadence="300" owner="": (performance-release progress cadence checkpoint "resume" owner)
-
-# Retry original receipt capture independently of acquisition and report promotion.
+# Measure the prepared pair and retain/promote its report; README is independent.
 [group('benchmarks and performance')]
 [positional-arguments]
-performance-capture owner *args:
-    uv run --locked --no-sync python -I tooling/release_candidate.py capture "$@"
+performance-release *args:
+    case "${1-}" in \
+        '') if [[ ! -e target/bench-reports/preparation.json && ! -L target/bench-reports/preparation.json ]]; then \
+                {{ _run }} research-repo-tools performance prepare tooling/performance-release.toml --fetch-tags --allow-git-mutations --release-intent --checkpoint target/bench-reports/release-checkpoint || exit $?; \
+            fi; set -- tooling/performance-release.toml --release-intent --checkpoint target/bench-reports/release-checkpoint ;; \
+        --resume) shift; set -- tooling/performance-release.toml --release-intent --checkpoint target/bench-reports/release-checkpoint --resume "$@" ;; \
+    esac; {{ _run }} research-repo-tools performance release "$@"
 
 # Verify the same clean default/all-feature package contract as main CI.
 [group('release')]
@@ -472,116 +453,145 @@ python-fix: sync
 python-typecheck: sync
     uv run --locked --no-sync --no-python-downloads research-repo-tools python typecheck
 
-# Dispatch verification of the original complete staging receipt.
-[group('release')]
-release-benchmarks tag owner="" selection="reviewed": _ensure-jq
-    #!/usr/bin/env bash
-    set -euo pipefail
-    tag={{ quote(tag) }}
-    [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "A canonical stable tag is required." >&2; exit 2; }
-    if [[ -n "${CANDIDATE_TRANSFER_FILE+x}" && ( -n {{ quote(owner) }} || {{ quote(selection) }} != reviewed ) ]]; then
-        echo "Select the transfer file or the release owner and selection." >&2
-        exit 2
-    fi
-    transfer="${CANDIDATE_TRANSFER_FILE-$(just --quiet _release-candidate record {{ quote(owner) }} --selection {{ quote(selection) }})}"
-    [[ -f "$transfer" && -r "$transfer" ]] || { echo "The selected transfer must be a readable file." >&2; exit 2; }
-    jq -e --arg tag "$tag" '.schema == "research-repo-tools/release-asset-batch/v1" and .state == "complete" and .target.repository == "acgetchell/markov-chain-monte-carlo" and .target.tag == $tag and .target.expected_title == $tag' -- "$transfer" >/dev/null
-    digest=$(uv run --locked --no-sync --project {{ quote(justfile_directory()) }} python -I -c 'import hashlib, sys; print(hashlib.file_digest(sys.stdin.buffer, "sha256").hexdigest())' < "$transfer")
-    gh workflow run release-benchmarks.yml --repo acgetchell/markov-chain-monte-carlo --ref "$tag" -f "tag=$tag" -F "candidate=@$transfer" -f "digest=$digest"
-
-# Bind the original acquisition to clean HEAD and signed native/package evidence.
-[group('release')]
-release-evidence owner="" selection="reviewed": (_release-candidate "verify" owner "--selection" selection)
-
-# Check the clean preparation commit against the original benchmark handoff before merge.
-[group('release')]
-release-preflight commit owner="": (_release-candidate "preflight" commit owner)
-
-# Inspect retained release state and print the next command without advancing it.
-[arg('checkpoint', long)]
-[group('release')]
-release-status owner="" selection="reviewed" checkpoint="target/bench-reports/release-checkpoint": (_release-candidate "status" owner "--selection" selection "--checkpoint" checkpoint)
-
-# Run the released reference's local orchestration from an external supplier runtime.
-[group('release')]
-[positional-arguments]
-[private]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-27T20:53:45Z", "--with", "research-repo-tools==0.3.3", "python", "-I")]
-_release-candidate *args:
-    import runpy
-    from pathlib import Path
-    from research_repo_tools.config import load
-    from research_repo_tools.release_runtime import isolated_release_runtime
-    root = Path.cwd().resolve()
-    with isolated_release_runtime(load(root=root)):
-        runpy.run_path(str(root / "tooling/release_candidate.py"), run_name="__main__")
-
-# Derive the accepted archive offline from the retained original measurements.
-[group('release')]
-release-archive owner="" selection="reviewed": (_release-candidate "archive" owner "--selection" selection)
-
-# Retrieve authenticated draft receipts or resume an original shared writer journal.
+# Prepare drafts, retrieve original receipts, verify targets, or upload attachments.
 [group('release')]
 [positional-arguments]
 release-assets +args:
-    {{ release_rrt }} release --isolated-runtime assets "$@"
+    {{ release_uv }} run --locked --group dev research-repo-tools release assets "$@"
 
-# Stage the signed Cargo archive and the accepted benchmark evidence in one batch.
-[group('release')]
-release-stage owner="" run_id="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--run-id" run_id)
-
-# Stage the same captured draft from an independently reviewed recovery artifact.
-[group('release')]
-release-stage-recovered run_id artifact_id artifact_sha256 release_id owner="" selection="reviewed": (_release-candidate "stage" owner "--selection" selection "--recovery" run_id artifact_id artifact_sha256 release_id)
-
-# Review the complete RRT staging receipt before GitHub publication.
-[group('release')]
-release-review tag owner="" selection="reviewed": (_release-candidate "review" tag owner "--selection" selection)
-
-# Verify independent maintainer dispatch inputs without builds or acquisition.
+# Dispatch verification of the configured benchmark attachment.
 [group('release')]
 [positional-arguments]
-release-receive destination *args:
-    just _release-candidate receive "$@"
+release-benchmarks tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow benchmarks "$@"
 
-# Reproduce and verify the signed package under the same gates on both sides of approval.
+# Create or verify evidence; add --format summary for human-readable verification.
+[group('release')]
 [positional-arguments]
+release-evidence *args:
+    case "${1-}" in \
+        '') {{ release_controller }} {{ release_tooling }}release evidence accept ;; \
+        accept) {{ release_controller }} {{ release_tooling }}release evidence "$@" ;; \
+        *) {{ release_uv }} run --locked --group dev research-repo-tools release evidence "$@" ;; \
+    esac
+
+# Compare the captured GitHub draft and changelog with the staged transfer.
+[group('release')]
+[positional-arguments]
+release-inspect tag:
+    {{ release_controller }} {{ release_tooling }}release workflow inspect "$1"
+
+# Verify retained candidate evidence against the clean release commit.
+[group('release')]
+[positional-arguments]
+release-preflight:
+    {{ release_controller }} {{ release_tooling }}release workflow preflight
+    just _release-readme-check
+
+# Compare the MCMC README, CSV and SVG with the original acquisition on the final commit.
 [private]
-_registry-candidate work *approval:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    work=$1
-    shift
-    just release-dependency-builds
-    just release-reproduce "$work/reproduced"
-    just release-receive "$work/accepted-candidate" --published "$@" \
-        --reproduced-archive "$work/reproduced/package/markov-chain-monte-carlo-${RELEASE_TAG#v}.crate" --tools "$work/reproduced/tools.json"
+[script("uv", "run", "--isolated", "--locked", "--only-group", "tooling", "python", "-I")]
+_release-readme-check:
+    from pathlib import Path
+    from research_repo_tools.performance_release import load_performance_release, load_readme_plan, parse_preparation
+    from research_repo_tools.release_backup import acquisition_directory
+    from research_repo_tools.release_metadata import read_package_info
 
-# Dispatch Cargo publication from the existing independently reviewed acceptance.
-[group('release')]
-release-upload tag owner="" selection="reviewed": (_release-candidate "upload" tag owner "--selection" selection)
+    root = Path.cwd()
+    settings = load_performance_release(root, "tooling/performance-release.toml")
+    owner = acquisition_directory(root, settings.repository, "v" + read_package_info(root).version)
+    preparation = parse_preparation((owner / "preparation.json").read_bytes())
+    changed = load_readme_plan(root, settings, identities=preparation.identities).changed_paths
+    if changed:
+        raise SystemExit("Committed README publication differs: " + ", ".join(path.relative_to(root).as_posix() for path in changed))
 
-# Native-only diagnostic; candidate reuse requires release-evidence.
+# Publish the reviewed GitHub draft using its frozen full inventory.
 [group('release')]
 [positional-arguments]
-[script("uv", "run", "--no-config", "--no-project", "--isolated", "--managed-python", "--exclude-newer", "2026-11-27T20:53:45Z", "--with", "research-repo-tools==0.3.3", "python", "-I")]
-release-native-evidence *args:
-    import sys
-    import tempfile
-    from pathlib import Path
-    from research_repo_tools.cli import main
-    from research_repo_tools.config import load
-    from research_repo_tools.measurement import resolve_revision
-    from research_repo_tools.release_metadata import read_package_info
-    from research_repo_tools.release_runtime import isolated_release_runtime
-    root = Path.cwd().resolve()
-    with isolated_release_runtime(load(root=root)), tempfile.TemporaryDirectory(prefix="mcmc-native-evidence-") as temporary:
-        sys.exit(main(["release", "evidence", "verify", "tooling/release-evidence.toml", "--checkout", str(root), "--commit", resolve_revision(root, "HEAD"), "--version", read_package_info(root).version, "--output", str(Path(temporary).resolve() / "selection.json"), *sys.argv[1:]]))
+release-publish tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow publish "$@" --approve
 
-# Require the exact reviewed immutable release and shared publishing assertions.
+# Recover the original failed published event using the reviewed Cargo candidate.
 [group('release')]
-release-gate tag:
-    {{ rrt }} release gate {{ quote(tag) }}
+[positional-arguments]
+release-recover-event tag +args:
+    {{ release_controller }} {{ release_tooling }}release workflow recover-event "$@"
+
+# Check the configured package's exact registry version without uploading.
+[group('release')]
+[positional-arguments]
+release-registry tag +args:
+    {{ release_uv }} run --locked --group dev research-repo-tools release registry "$@"
+
+# Compare the full draft inventory with the accepted files and freeze its digest.
+[group('release')]
+[positional-arguments]
+release-review tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow review "$@"
+
+# Invoke a Just recipe under the reviewed exact uv, including from a mismatched shell.
+[env("RRT_RELEASE_JUSTFILE", justfile())]
+[env("RRT_RELEASE_PATH", env("PATH"))]
+[env("RRT_RELEASE_UV", env("UV", ""))]
+[env("RRT_RELEASE_UV_RUN_RECURSION_DEPTH", env("UV_RUN_RECURSION_DEPTH", ""))]
+[env("RRT_RELEASE_VIRTUAL_ENV", env("VIRTUAL_ENV", ""))]
+[group('release')]
+[positional-arguments]
+[script("uv", "run", "--no-config", "--no-project", "--isolated", "--python", ">=3.11,<4", "python", "-I")]
+release-run +args:
+    import os, re, subprocess, sys, tomllib
+    with open("pyproject.toml", "rb") as manifest:
+        tool = tomllib.load(manifest).get("tool")
+    uv = tool.get("uv") if isinstance(tool, dict) else None
+    pin = uv.get("required-version") if isinstance(uv, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r"==(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", pin):
+        sys.exit("release-run requires [tool.uv].required-version = ==X.Y.Z")
+
+    # The bootstrap interpreter is temporary. Restore the caller's resolver and controller identity.
+    for key in ("PATH", "UV", "UV_RUN_RECURSION_DEPTH", "VIRTUAL_ENV"):
+        original = os.environ.pop("RRT_RELEASE_" + key)
+        if original:
+            os.environ[key] = original
+        else:
+            os.environ.pop(key, None)
+    selected = os.environ.pop("RRT_RELEASE_JUSTFILE")
+    args = sys.argv[1:]
+    if args[0] == "--exec-uv":
+        if len(args) < 3:
+            sys.exit("release-run --exec-uv requires an environment argument and a uv command")
+        environment, *arguments = args[1:]
+        if environment:
+            os.environ["VIRTUAL_ENV"] = environment
+        command = ["uv", *arguments]
+    else:
+        command = ["just", "--justfile", selected, *args]
+    if subprocess.check_output(["uv", "--version"], text=True).split()[:2] != ["uv", pin[2:]]:
+        command = ["uv", "tool", "run", "--no-config", "--isolated", "--from", "uv" + pin, "--", *command]
+    sys.exit(subprocess.run(command).returncode)
+
+# Stage or resume the authenticated release on its original draft.
+[group('release')]
+[positional-arguments]
+release-stage *args:
+    {{ release_controller }} {{ release_tooling }}release workflow stage "$@" --approve
+
+# Inspect the retained records for this release commit.
+[group('release')]
+[positional-arguments]
+release-status *args:
+    {{ release_controller }} {{ release_tooling }}release workflow status "$@"
+
+# Request the protected registry deployment or resume its existing run.
+[group('release')]
+[positional-arguments]
+release-upload tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow upload "$@" --approve
+
+# Verify the exact published package against the reviewed assets.
+[group('release')]
+[positional-arguments]
+release-verify tag *args:
+    {{ release_controller }} {{ release_tooling }}release workflow verify "$@"
 
 # Extract release notes from the root changelog or its archives
 [group('release')]
@@ -592,32 +602,6 @@ release-notes tag:
 [group('release')]
 release-package directory="":
     {{ _run }} research-repo-tools validation cargo-package --package markov-chain-monte-carlo{{ if directory == "" { "" } else { " --output " + quote(directory) } }}
-
-# Reproduce the Cargo archive and tool identities before obtaining registry credentials.
-[group('release')]
-release-reproduce directory:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    destination={{ quote(directory) }}
-    mkdir "$destination"
-    {{ rrt }} toolchain run --tool cargo -- cargo package --locked --package markov-chain-monte-carlo --no-verify --target-dir "$destination"
-    cargo_identity=$({{ rrt }} toolchain run --tool cargo -- cargo --version)
-    rustc_identity=$({{ rrt }} toolchain run --tool cargo -- rustc --version --verbose)
-    jq -n --arg cargo "$cargo_identity" --arg rustc "$rustc_identity" '{cargo: $cargo, rustc: $rustc}' > "$destination/tools.json"
-
-# Approve GitHub publication after rechecking the existing review and archive.
-[group('release')]
-release-publish tag owner="" selection="reviewed": (_release-candidate "publish" tag owner "--selection" selection)
-
-# Require the stable GitHub Release/assets and exact published registry version.
-[group('release')]
-release-verify tag target="":
-    {{ rrt }} release verify {{ quote(tag) }} --require-crate-asset --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }}
-
-# Observe immutable GitHub assets and the exact registry version without using the checkout.
-[group('release')]
-release-visibility tag target="":
-    {{ release_rrt }} release visibility --repository acgetchell/markov-chain-monte-carlo --registry crates-io --package markov-chain-monte-carlo --required-asset {{ quote("markov-chain-monte-carlo-" + tag + "-criterion-baseline.tar.gz") }} --required-asset {{ quote("markov-chain-monte-carlo-" + replace_regex(tag, "^v", "") + ".crate") }} --attempts 7 --interval 10{{ if target == "" { "" } else { " --target " + quote(target) } }} -- {{ quote(tag) }}
 
 # Require matching final changelog, package and citation metadata.
 [group('release')]
@@ -701,28 +685,17 @@ spell-check:
 sync:
     {{ _run }} uv sync --locked --managed-python --group dev
 
-# Create or explicitly replace a local annotated tag after full review (maintainer only).
-[arg('commit', long)]
-[arg('force', long, value='--force')]
+# Create a local annotated release tag after checking final metadata.
 [group('release')]
-tag version owner="" selection="reviewed" commit="" force="": (_release-tag version owner selection commit force "")
+[positional-arguments]
+tag tag *args:
+    {{ release_controller }} {{ release_tooling }}changelog tag "$@"
 
-# Preview the annotation for the reviewed commit without creating the tag.
-[arg('commit', long)]
-[arg('force', long, value='--force')]
+# Preview the release annotation without changing Git state.
 [group('release')]
-tag-preview version owner="" selection="reviewed" commit="" force="": (_release-tag version owner selection commit force "--dry-run")
-
-[private]
-_release-tag version owner selection commit force mode:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    commit={{ quote(commit) }}
-    if [[ -z "$commit" ]]; then
-        commit="$(git --no-pager rev-parse HEAD)"
-    fi
-    just _release-candidate reviewed {{ quote("--tag=" + version) }} {{ quote(owner) }} --selection {{ quote(selection) }} --commit "$commit"
-    {{ rrt }} toolchain run --tool cargo -- research-repo-tools changelog tag {{ quote(version) }} --commit "$commit"{{ if force == "" { "" } else { " " + quote(force) } }}{{ if mode == "" { "" } else { " " + quote(mode) } }}
+[positional-arguments]
+tag-preview tag *args:
+    {{ release_controller }} {{ release_tooling }}changelog tag "$@" --dry-run
 
 # Focused local Rust buckets: unit tests plus rustdoc doctests.
 [group('tests and coverage')]

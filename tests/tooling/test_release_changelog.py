@@ -29,10 +29,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize("quotation", ["", "'", '"'])
-def test_omitted_date_reuses_prepared_leap_date_for_generation_and_preview(project: Path, capsys: pytest.CaptureFixture[str], quotation: str) -> None:
+def test_omitted_date_reuses_prepared_leap_date_for_generation_and_preview(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     citation = project / "CITATION.cff"
-    contents = f"version: 0.5.2\ndate-released: {quotation}2000-02-29{quotation}\n".encode()
+    contents = b"version: 0.5.2\ndate-released: 2000-02-29\n"
     citation.write_bytes(contents)
     command = ["--root", str(project), "changelog", "generate", "--tag", "v0.5.2"]
 
@@ -58,42 +57,21 @@ def test_explicit_override_and_untagged_preview_do_not_require_citation(project:
     assert not (project / "docs").exists()
 
 
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        (None, "CITATION.cff"),
-        (b"[", "invalid citation YAML"),
-        (b"- item\n", "top-level YAML mapping"),
-        (b"version: 0.5.2\n", "top-level date-released"),
-        (b"date-released: 2000-02-29\n", "top-level version"),
-        (b"version: 0.5.1\ndate-released: 2000-02-29\n", "must match v0.5.2"),
-        (b"version: 0.5.2\ndate-released: 2001-02-29\n", "YYYY-MM-DD calendar date"),
-        (b"version: 0.5.2\ndate-released: 20000229\n", "top-level date-released"),
-        (b"version: 0.5.2\ndate-released: \n", "top-level date-released"),
-        (b"version: 0.5.2\ndate-released: [2000-02-29]\n", "top-level date-released"),
-        (b"version: 0.5.2\ndate-released: 2000-02-29\ndate-released: 2000-03-01\n", "exactly one"),
-        (b"version: 0.5.2\nversion: 0.5.3\ndate-released: 2000-02-29\n", "exactly one"),
-    ],
-)
-def test_invalid_default_metadata_preserves_release_artifacts(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], invalid: tuple[bytes | None, str]
-) -> None:
-    contents, diagnostic = invalid
+def test_numeric_citation_date_preserves_release_artifacts(project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    contents = b"version: 0.5.2\ndate-released: 20000229\n"
     citation = project / "CITATION.cff"
-    if contents is not None:
-        citation.write_bytes(contents)
+    citation.write_bytes(contents)
     retained = project / "CHANGELOG.md"
     retained.write_bytes(b"retained changelog\r\n")
     monkeypatch.setattr(changelog, "run_safe_command", lambda *_args, **_kwargs: pytest.fail("invalid metadata must not generate anything"))
     assert main(["--root", str(project), "changelog", "generate", "--tag", "v0.5.2"]) == 1
     output = capsys.readouterr()
     assert output.out == ""
-    assert diagnostic in output.err
+    assert "top-level date-released" in output.err
     assert "citation" in output.err
     assert retained.read_bytes() == b"retained changelog\r\n"
     assert not (project / "docs").exists()
-    if contents is not None:
-        assert citation.read_bytes() == contents
+    assert citation.read_bytes() == contents
 
 
 def test_normal_alias_and_preview_support_an_optional_explicit_date() -> None:

@@ -5,11 +5,14 @@ it never times Rust or represents the data as scientific measurements.
 """
 
 import hashlib
+import io
 import json
 import shutil
 import subprocess
+import sys
+import textwrap
 import tomllib
-from dataclasses import replace
+from contextlib import redirect_stderr
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -22,32 +25,34 @@ from research_repo_tools import (
     dependency_provenance,
     measurement,
     performance_release,
-    release_publishing,
     release_validation,
+    staged_benchmark,
 )
 from research_repo_tools.benchmark_series import SeriesBaseline, SeriesPair
-from research_repo_tools.candidate_reuse import parse_candidate_policy, verify_candidate_archive
+from research_repo_tools.candidate_reuse import parse_candidate_policy, plan_candidate_archive, verify_candidate_archive
 from research_repo_tools.cli import main as shared_main
 from research_repo_tools.common_measurement import DiscoveryPolicy
 from research_repo_tools.evidence import deterministic_json, parse_evidence, serialize_evidence
 from research_repo_tools.host_metadata import HostMetadata
 from research_repo_tools.measurement import load_measurement, resolve_revision
-from research_repo_tools.performance_progress import ProgressReporter
-from research_repo_tools.process import run_git_bytes
+from research_repo_tools.process import run_command, run_git_bytes
 from research_repo_tools.publication import publish_publication
+from research_repo_tools.registry import RegistryVersion
 from research_repo_tools.release_assets import ReleaseTarget
+from research_repo_tools.release_backup import acquisition_directory, evidence_directory
 from research_repo_tools.releases import PublishedRelease
 from research_repo_tools.scheduled_runs import parse_scheduled_run
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 from research_repo_tools.suite_runs import parse_suite_run
-from tooling import release_candidate as candidate
 
-from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, cargo_package, fetch_staged_assets, install_transfer
+from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, install_transfer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
+REPOSITORY = "acgetchell/markov-chain-monte-carlo"
+SETTINGS = "tooling/performance-release.toml"
 
 
 def git(root: Path, *args: str) -> None:
@@ -66,6 +71,7 @@ def configure_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate the fixture's home and exclude the user's global and system Git settings."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "absent-gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("RRT_RELEASE_ACQUISITION", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "fixture-home"))
 
 
@@ -80,6 +86,7 @@ def fixture_checkout(tmp_path: Path) -> Path:
         "tooling/performance-publication.toml",
         "tooling/performance-release-interpretation.md",
         "tooling/release-evidence.toml",
+        "tooling/release-workflow.toml",
         "benches/stepping.rs",
         "rust-toolchain.toml",
     ):
@@ -107,7 +114,6 @@ def fixture_checkout(tmp_path: Path) -> Path:
 def install_synthetic_criterion(root: Path, monkeypatch: pytest.MonkeyPatch, *, interrupt: bool = False) -> list[tuple[str, ...]]:
     """Supply deterministic raw Criterion files for the actual 22 MCMC workloads."""
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", lambda *_args, **_kwargs: ())
-    monkeypatch.setattr(candidate, "check_release_dependencies", lambda *_args, **_kwargs: ())
     plan = load_measurement(root, "tooling/measurement-release-signal.toml")
     assert isinstance(plan, SuiteMeasurementPlan)
     policy = plan.suites[0].measurement.current.policy
@@ -164,7 +170,7 @@ def install_synthetic_criterion(root: Path, monkeypatch: pytest.MonkeyPatch, *, 
     return calls
 
 
-def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool = False) -> tuple[Path, Path]:
+def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """Return a disposable checkout and its independent owner after a resumed acquisition.
 
     Synthetic Criterion samples drive the real capture path. Interrupt the second
@@ -174,28 +180,23 @@ def acquire_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: 
     root = fixture_checkout(tmp_path)
     calls = install_synthetic_criterion(root, monkeypatch, interrupt=True)
     monkeypatch.setattr(performance_release, "published_releases", lambda *_args, **_kwargs: (PublishedRelease("v0.5.2", datetime(2026, 10, 1, tzinfo=UTC)),))
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    performance_release.prepare_performance(root, settings)
-    owner = tmp_path / "independent owner"
+    settings = performance_release.load_performance_release(root, SETTINGS)
+    checkpoint = "target/checkpoint"
+    performance_release.prepare_performance(root, settings, release_intent=True, checkpoint=checkpoint)
+    owner = acquisition_directory(root, REPOSITORY, "v0.5.42")
     with pytest.raises(RuntimeError, match="fixture interruption"):
-        candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+        performance_release.measure_release(root, settings, release_intent=True, checkpoint=checkpoint)
     assert sum("--save-baseline=retained" in command for command in calls) == 3
-    reservation = candidate.preparation_record(owner)
-    assert reservation.read_bytes() == (root / settings.preparation).read_bytes()
     assert not owner.exists()
-    if legacy:
-        # Older runs saved the same original preparation directly in the owner.
-        reservation.parent.rename(owner)
-    (root / settings.preparation).unlink()
-    candidate.acquire(root, owner, "target/checkpoint", resume=True, progress=ProgressReporter(mode="none"))
+    with pytest.raises(ValueError, match="existing acquisition"):
+        performance_release.prepare_performance(root, settings, release_intent=True, checkpoint=checkpoint)
+    performance_release.measure_release(root, settings, release_intent=True, checkpoint=checkpoint, resume=True)
     assert sum("--save-baseline=retained" in command for command in calls) == 5
     evidence = parse_evidence((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes())
     assert len(parse_scheduled_run(evidence).trials) == 2
-    assert candidate.selected_owner(root) == owner.resolve()
-
     forbid_acquisition(monkeypatch)
-    with pytest.raises(ValueError, match="raw acquisition already retained; use just performance-capture"):
-        candidate.acquire(root, owner, "target/checkpoint", resume=True, progress=ProgressReporter(mode="none"))
+    with pytest.raises(ValueError, match="already exists"):
+        performance_release.measure_release(root, settings, release_intent=True, checkpoint=checkpoint, resume=True)
     publish_publication(performance_release.load_readme_plan(root, settings))
     commit(root)
     return root, owner
@@ -209,7 +210,6 @@ def forbid_acquisition(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(common_measurement, "run_command_live", forbidden)
     monkeypatch.setattr(criterion_inventory, "run_command", forbidden)
-    monkeypatch.setattr(candidate, "measure_and_retain", forbidden)
     monkeypatch.setattr(measurement, "measure_pair", forbidden)
 
 
@@ -247,119 +247,61 @@ def configure_series(root: Path, *, initial: bool) -> None:
         (directory / filename).write_bytes(tomli_w.dumps(config).encode())
 
 
-def verify_series_attachment(root: Path, owner: Path, final: str, review: pytest.MonkeyPatch) -> None:
-    """Revalidate the original evidence and execute both workflow jobs against the inert provider."""
-    provider = EvidenceProvider(final)
-    for endpoint in ("releases?per_page=100&page=1", "git/ref/tags/v0.5.2"):
-        provider.responses[endpoint] = candidate.api(endpoint, repository=candidate.REPOSITORY)
-    provider.install(review)
-    review.setattr(candidate, "api", provider.api)
-    tmp_path = owner.parent
-    original = (owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()
-    candidate.preflight(root, owner, final)
-    accepted = candidate.verify(root, owner)
-    assert candidate.verify_existing(root, owner, "reviewed") == accepted
-    archive = candidate.archive(owner, final)
-    policy = parse_candidate_policy((accepted.parent / "policy.json").read_bytes())
-    assert serialize_evidence(verify_candidate_archive(archive, policy, accepted.read_bytes())) == original
-    target = ReleaseTarget(candidate.REPOSITORY, policy.tag, 42, final, policy.tag)
-    crate = candidate.crate_name(policy.tag)
-    files = (accepted.parent / "policy.json", accepted, archive)
-    payloads = {path.name: path.read_bytes() for path in files} | {crate: provider.crate}
-    transfer = install_transfer(
-        tmp_path,
-        review,
-        target,
-        payloads,
+def accept_original(root: Path, owner: Path, final: str) -> Path:
+    """Recheck signed native evidence and the original acquisition for the committed candidate."""
+    args = ["--root", str(root), "release"]
+    assert shared_main([*args, "workflow", "preflight"]) == 0
+    assert shared_main([*args, "evidence", "accept"]) == 0
+    state = evidence_directory(root, REPOSITORY, "v0.5.42", final).parent
+    acceptance = (state / "acceptance.json").read_bytes()
+    assert shared_main([*args, "evidence", "accept"]) == 0
+    assert (state / "acceptance.json").read_bytes() == acceptance
+    policy = parse_candidate_policy((state / "policy.json").read_bytes())
+    assert policy.commit == final
+    assert policy.candidate.revision != final
+    for name in ("run.json", "evidence.json"):
+        shutil.copyfile(owner / name, state / name)
+    archive = plan_candidate_archive(state, "run.json", "evidence.json", "policy.json", "acceptance.json", "benchmark.tar.gz")
+    publish_publication(archive)
+    assert serialize_evidence(verify_candidate_archive(state / "benchmark.tar.gz", policy, acceptance)) == (
+        (owner / "run.json").read_bytes(),
+        (owner / "evidence.json").read_bytes(),
     )
-    payload = deterministic_json(transfer["data"])
-    digest = hashlib.sha256(payload).hexdigest()
-    assert fetch_staged_assets(tmp_path, payload, digest, review) == 0
-    # The disposable benchmark checkout has no release notes or protected GitHub branch.
-    # Keep the actual checkout, release commit, configured checks, and acceptance verification.
-    review.setattr(release_publishing, "check_metadata", lambda *_: None)
-    review.setattr(release_publishing, "_protected_source", lambda *_: None)
-    verified = verify_draft_benchmark(root, tmp_path, payload, provider)
-    assert verified.read_bytes() == accepted.read_bytes()
-    assert list(verified.parent.iterdir()) == [verified]
-
-    review.setenv("GITHUB_WORKFLOW_REF", f"{candidate.REPOSITORY}/.github/workflows/publish-crates.yml@refs/tags/{policy.tag}")
-    review.setattr(candidate, "check_reviewed_release", lambda *_args, **_kwargs: replace(transfer["release"](), draft=False, immutable=True))
-
-    def download(_root: Path, _repository: str, _tag: str, name: str, path: Path, *, expected_sha256: str) -> None:
-        assert hashlib.sha256(payloads[name]).hexdigest() == expected_sha256
-        path.write_bytes(payloads[name])
-
-    review.setattr(candidate, "download_release_asset", download)
-    reconstructed = tmp_path / crate
-    reconstructed.write_bytes(provider.crate)
-    tools = tmp_path / "producer-tools.json"
-    tools.write_bytes(deterministic_json(CARGO_TOOLS))
-    reviewed = candidate.ReviewedAcceptance(hashlib.sha256(accepted.read_bytes()).hexdigest(), reconstructed, tools, expected=accepted.read_bytes())
-    published = tmp_path / "verified-for-cargo"
-    verify_registry_approval(root, published, payload, reviewed, provider)
-    tools.write_bytes(deterministic_json(CARGO_TOOLS | {"rustc": "different toolchain"}))
-    with pytest.raises(ValueError, match="Cargo reproduction bytes or tools differ"):
-        candidate.receive(root, published, payload, digest, source=reviewed)
-    tools.write_bytes(deterministic_json(CARGO_TOOLS))
-    reconstructed.write_bytes(cargo_package(policy.tag[1:], final, extra=b"changed package"))
-    with pytest.raises(ValueError, match="transported candidate bytes differ"):
-        candidate.receive(root, published, payload, digest, source=reviewed)
-    assert (published / "acceptance.json").read_bytes() == accepted.read_bytes()
-
-
-def verify_draft_benchmark(root: Path, workspace: Path, transfer: bytes, provider: EvidenceProvider) -> Path:
-    """Require each independent SARIF analysis before retaining the benchmark acceptance."""
-    digest = hashlib.sha256(transfer).hexdigest()
-    destination, incoming = workspace / "accepted-candidate", workspace / "incoming-candidate"
-    for name in ("Clippy SARIF Analysis", "Repository Rule SARIF Analysis"):
-        check = next(item for item in provider.checks if item["name"] == name)
-        check["conclusion"] = "failure"
-        with pytest.raises(ValueError, match=name):
-            candidate.receive(root, destination, transfer, digest, source=incoming)
-        assert not destination.exists()
-        check["conclusion"] = "success"
-    return candidate.receive(root, destination, transfer, digest, source=incoming)
-
-
-def verify_registry_approval(root: Path, destination: Path, transfer: bytes, reviewed: candidate.ReviewedAcceptance, provider: EvidenceProvider) -> None:
-    """Exercise the first and protected approval passes against the original asset and attempt."""
-    digest = hashlib.sha256(transfer).hexdigest()
-    initial = replace(reviewed, expected=None)
-    for approval in (initial, reviewed):
-        assert candidate.receive(root, destination, transfer, digest, source=approval).read_bytes() == reviewed.expected
-    with pytest.raises(ValueError, match="differs from the immutable staging receipt"):
-        candidate.receive(root, destination, transfer, digest, source=replace(initial, sha256="f" * 64))
-    original_attempt = provider.run["run_attempt"]
-    provider.run["run_attempt"] += 1
-    with pytest.raises(ValueError, match="selected run or attempt changed"):
-        candidate.receive(root, destination, transfer, digest, source=initial)
-    provider.run["run_attempt"] = original_attempt
+    return state
 
 
 def test_approved_series_initialization_then_counterbalanced_successor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_owner = tmp_path / "operator handoff"
+    monkeypatch.setenv("RRT_RELEASE_ACQUISITION", str(operator_owner))
     configure_git(tmp_path, monkeypatch)
     root = fixture_checkout(tmp_path)
     calls = install_synthetic_criterion(root, monkeypatch)
     published = {"v0.5.2": resolve_revision(root, "v0.5.2")}
 
     def history(endpoint: str, *, repository: str) -> object:
-        assert repository == candidate.REPOSITORY
+        assert repository == REPOSITORY
         if endpoint == "releases?per_page=100&page=1":
             return [
-                {"id": i, "tag_name": tag, "draft": False, "prerelease": False, "published_at": "2026-10-01T00:00:00Z"} for i, tag in enumerate(published, 1)
+                {"id": i, "tag_name": tag, "draft": False, "prerelease": False, "published_at": "2026-10-01T00:00:00Z"} for i, tag in enumerate(published, 41)
             ]
+        if endpoint == "releases/tags/v0.5.42":
+            return {
+                "id": 42,
+                "tag_name": "v0.5.42",
+                "url": f"https://api.github.com/repos/{repository}/releases/42",
+                "draft": False,
+                "prerelease": False,
+                "immutable": True,
+            }
         tag = endpoint.removeprefix("git/ref/tags/")
         return {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": published[tag]}}
 
     monkeypatch.setattr(release_validation, "api", history)
-    monkeypatch.setattr(candidate, "api", history)
     configure_series(root, initial=True)
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    prepared = performance_release.prepare_performance(root, settings)
-    assert isinstance(prepared.pair, SeriesBaseline)
-    owner = tmp_path / "initial owner"
-    candidate.acquire(root, owner, "target/initial-checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+    settings = performance_release.load_performance_release(root, SETTINGS)
+    assert isinstance(performance_release.prepare_performance(root, settings).pair, SeriesBaseline)
+    owner = acquisition_directory(root, REPOSITORY, "v0.5.42")
+    performance_release.measure_release(root, settings, release_intent=True, checkpoint="target/initial-checkpoint")
     original = (owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()
     run = parse_suite_run(parse_evidence(*original))
     assert run.series_baseline
@@ -373,26 +315,41 @@ def test_approved_series_initialization_then_counterbalanced_successor(tmp_path:
         assert b"Confidence level: 95%" in readme
         assert b"Baseline / current" not in readme
         final = commit(root)
-        verify_series_attachment(root, owner, final, review)
+        provider = EvidenceProvider(final)
+        for endpoint in ("releases?per_page=100&page=1", "git/ref/tags/v0.5.2"):
+            provider.responses[endpoint] = history(endpoint, repository=REPOSITORY)
+        provider.install(review)
+        state = accept_original(root, owner, final)
+        check_benchmark(root, state, final, provider, review)
 
-    git(root, "-c", "tag.gpgsign=false", "tag", "v0.5.42")
-    published["v0.5.42"] = final
+        git(root, "-c", "tag.gpgsign=false", "tag", "v0.5.42")
+        published["v0.5.42"] = final
+        for endpoint in ("releases?per_page=100&page=1", "git/ref/tags/v0.5.42", "releases/tags/v0.5.42"):
+            provider.responses[endpoint] = history(endpoint, repository=REPOSITORY)
+        check_published_approval(root, owner, state, provider, review)
+
+    check_paired_successor(root, final)
+    assert sum("--save-baseline=retained" in command for command in calls) == 5
+    assert ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()) == original
+    assert not operator_owner.exists()
+
+
+def check_paired_successor(root: Path, final: str) -> None:
+    """Select the inaugurated series as baseline and retain both alternating trials."""
     package = root / "Cargo.toml"
     package.write_bytes(package.read_bytes().replace(b"0.5.42", b"0.5.43"))
     configure_series(root, initial=False)
-    successor = performance_release.load_performance_release(root, candidate.SETTINGS)
+    successor = performance_release.load_performance_release(root, SETTINGS)
     pair = performance_release.prepare_performance(root, successor).pair
     assert isinstance(pair, SeriesPair)
     assert pair.history.predecessor == ("v0.5.42", final)
-    next_owner = tmp_path / "successor owner"
-    candidate.acquire(root, next_owner, "target/successor-checkpoint", resume=False, progress=ProgressReporter(mode="none"))
+    next_owner = acquisition_directory(root, REPOSITORY, "v0.5.43")
+    performance_release.measure_release(root, successor, release_intent=True, checkpoint="target/successor-checkpoint")
     paired = parse_scheduled_run(parse_evidence((next_owner / "run.json").read_bytes(), (next_owner / "evidence.json").read_bytes()))
     assert len(paired.trials) == 2
     publish_publication(performance_release.load_readme_plan(root, successor))
     assert b"Baseline / current" in (root / "README.md").read_bytes()
     assert (root / "docs/assets/release-performance.svg").is_file()
-    assert sum("--save-baseline=retained" in command for command in calls) == 5
-    assert ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()) == original
 
 
 @pytest.fixture(scope="module")
@@ -402,12 +359,16 @@ def retained_acquisition(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
         return acquire_fixture(tmp_path_factory.mktemp("candidate template"), patch)
 
 
-def test_resume_original_owner_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    acquire_fixture(tmp_path, monkeypatch, legacy=True)
+@pytest.fixture
+def evidence_provider(retained_acquisition: tuple[Path, Path]) -> EvidenceProvider:
+    root, _ = retained_acquisition
+    return EvidenceProvider(resolve_revision(root, "HEAD"))
 
 
 @pytest.fixture
-def acquired(retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def acquired(
+    retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence_provider: EvidenceProvider
+) -> tuple[Path, Path]:
     """Copy the checkout and owner for one test, omitting target and substituting provider responses.
 
     Discovery and timing are disabled so recovery must use retained evidence.
@@ -415,205 +376,135 @@ def acquired(retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatc
     source, record = retained_acquisition
     configure_git(tmp_path, monkeypatch)
     root = shutil.copytree(source, tmp_path / source.name, ignore=shutil.ignore_patterns("target"))
-    owner = shutil.copytree(record, tmp_path / record.name)
+    owner = shutil.copytree(record, acquisition_directory(root, REPOSITORY, "v0.5.42"))
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", lambda *_args, **_kwargs: ())
-    monkeypatch.setattr(candidate, "check_release_dependencies", lambda *_args, **_kwargs: ())
     forbid_acquisition(monkeypatch)
-    EvidenceProvider(resolve_revision(root, "HEAD")).install(monkeypatch)
+    evidence_provider.install(monkeypatch)
     return root, owner
 
 
-def test_recommended_capture_recovers_missing_scratch_from_original_owner(acquired: tuple[Path, Path]) -> None:
-    """Recover at the measured revision with all timing and discovery disabled by the fixture."""
+def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvider, patch: pytest.MonkeyPatch) -> None:
+    """Run the hosted receiver and verifier on the reviewed transfer and on a substituted crate."""
+    tag = "v0.5.42"
+    target = ReleaseTarget(REPOSITORY, tag, 42, final, tag)
+    crate = f"markov-chain-monte-carlo-{tag[1:]}.crate"
+    files = {name: (state / name).read_bytes() for name in ("policy.json", "acceptance.json")}
+    files[f"markov-chain-monte-carlo-{tag}-criterion-baseline.tar.gz"] = (state / "benchmark.tar.gz").read_bytes()
+    patch.setattr(staged_benchmark, "api", provider.api)
+    for altered in (False, True):
+        work = state / ("substituted" if altered else "original")
+        work.mkdir()
+        inputs = files | {crate: provider.crate + (b"changed" if altered else b"")}
+        transfer = deterministic_json(install_transfer(work, patch, target, inputs))
+        event = {"inputs": {"tag": tag, "transfer": transfer.decode(), "digest": hashlib.sha256(transfer).hexdigest()}}
+        (work / "event.json").write_bytes(deterministic_json(event))
+        directory = ["--directory", str(work / "incoming")]
+        command = ["--root", str(root), "release", "workflow"]
+        assert shared_main([*command, "receive-benchmark", "--repository", REPOSITORY, *directory]) == 0
+        with redirect_stderr(io.StringIO()) as errors:
+            status = shared_main([*command, "check-benchmark", *directory])
+        if altered:
+            assert status == 1
+            assert "staged Cargo archive differs from the independently signed native artifact" in errors.getvalue()
+        else:
+            assert status == 0, errors.getvalue()
+
+
+def check_published_approval(root: Path, owner: Path, state: Path, provider: EvidenceProvider, patch: pytest.MonkeyPatch) -> None:
+    """Replay the crates.io approval job with the exact assets previously verified on the draft."""
+    tag = "v0.5.42"
+    final = resolve_revision(root, tag)
+    target = ReleaseTarget(REPOSITORY, tag, 42, final, tag)
+    work = state / "approval"
+    package = work / "package"
+    package.mkdir(parents=True)
+    original = state / "original"
+    staged = json.loads((original / "event.json").read_bytes())["inputs"]
+    inventory = json.loads(staged["transfer"])["assets"]
+    assets = {name: (original / "incoming" / name).read_bytes() for name in sorted(inventory, key=lambda name: inventory[name]["id"])}
+    crate = f"markov-chain-monte-carlo-{tag[1:]}.crate"
+    (package / crate).write_bytes(provider.crate)
+    install_transfer(work, patch, target, assets, published=True)
+    receipt = {"acceptance_sha256": hashlib.sha256(assets["acceptance.json"]).hexdigest(), "crate_sha256": hashlib.sha256(assets[crate]).hexdigest()}
+    proof = {
+        "run": 102,
+        "attempt": 1,
+        "artifact": 302,
+        "digest": "sha256:" + "b" * 64,
+        "transfer": staged["digest"],
+        "acceptance": receipt["acceptance_sha256"],
+        **{name: (owner / f"{name}.sha256").read_text(encoding="ascii").strip() for name in ("acquisition", "publication")},
+    }
+    (work / "event.json").write_bytes(deterministic_json({"inputs": {"tag": tag, "transfer": staged["transfer"], "proof": json.dumps(proof)}}))
+
+    def download(_root: Path, repository: str, release: str, name: str, destination: Path, *, expected_sha256: str) -> None:
+        assert (repository, release) == (REPOSITORY, tag)
+        assert hashlib.sha256(assets[name]).hexdigest() == expected_sha256
+        destination.write_bytes(assets[name])
+
+    patch.setattr("research_repo_tools.published_event.api", provider.api)
+    patch.setattr("research_repo_tools.published_event.download_release_asset", download)
+    patch.setattr("research_repo_tools.published_event._receive_event", lambda *_args: (receipt, lambda: None))
+    patch.setattr("research_repo_tools.registry_dispatch._tools", lambda _root: CARGO_TOOLS)
+    patch.setattr(
+        "research_repo_tools.registry_dispatch.lookup_version", lambda registry, name, version: RegistryVersion(registry, name, version, present=False)
+    )
+    patch.setattr("research_repo_tools.release_publishing._remote_commit", lambda *_args: final)
+    patch.setattr("research_repo_tools.changelog.notes", lambda *_args: ("Fixture release notes", tag))
+    patch.setattr("research_repo_tools.release_publishing.check_release_source", lambda *_args, **_kwargs: final)
+    approve = ["--root", str(root), "release", "workflow", "check-dispatch", "--target-dir", str(work)]
+    with redirect_stderr(io.StringIO()) as errors:
+        assert shared_main(approve) == 0, errors.getvalue()
+        with patch.context() as moved:
+            moved.setitem(
+                provider.responses, f"git/ref/tags/{tag}", {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": resolve_revision(root, "v0.5.2")}}
+            )
+            assert shared_main(approve) == 1
+            assert "tag, commit or workload contract differs" in errors.getvalue()
+        assert shared_main(approve) == 0, errors.getvalue()
+    assert (state / "acceptance.json").read_bytes() == assets["acceptance.json"]
+
+
+def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(
+    acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, evidence_provider: EvidenceProvider
+) -> None:
     root, owner = acquired
-    original = {path.name: path.read_bytes() for path in owner.iterdir() if path.is_file()}
-    preparation = performance_release.parse_preparation(original["preparation.json"])
-    git(root, "checkout", "--quiet", "--detach", preparation.current_revision)
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    assert not (root / settings.preparation).exists()
-    command = candidate.retained_capture_command(root, owner, settings.payload, settings.manifest)
-    assert command == ("just", "performance-capture", str(owner))
-    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["capture", *command[2:]]))
-    assert (root / settings.preparation).read_bytes() == original["preparation.json"]
-    assert (root / settings.payload).read_bytes() == original["run.json"]
-    assert (root / settings.manifest).read_bytes() == original["evidence.json"]
-    assert candidate.selected_owner(root) == owner.resolve()
-    assert {path.name: path.read_bytes() for path in owner.iterdir() if path.is_file()} == original
-
-
-def test_capture_rejects_stale_owner_before_restoring_scratch(acquired: tuple[Path, Path]) -> None:
-    """The final publication commit differs from the original measurement revision."""
-    root, owner = acquired
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    with pytest.raises(ValueError, match="stale preparation"):
-        candidate.capture(root, owner)
-    assert not any((root / path).exists() for path in (settings.preparation, settings.payload, settings.manifest))
-
-
-def test_capture_after_shared_measurement_recovers_reserved_preparation_and_scratch(acquired: tuple[Path, Path]) -> None:
-    root, completed = acquired
-    owner = completed.with_name("interrupted owner")
-    reserved = owner.with_name(owner.name + ".pending")
-    reserved.mkdir()
-    original = (completed / "preparation.json").read_bytes()
-    (reserved / "preparation.json").write_bytes(original)
-    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(original).current_revision)
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    payload, manifest = root / settings.payload, root / settings.manifest
-    payload.parent.mkdir(parents=True, exist_ok=True)
-    payload.write_bytes((completed / "run.json").read_bytes())
-    manifest.write_bytes(b"{}")
-    command = candidate.retained_capture_command(root, owner, settings.payload, settings.manifest)
-    assert command == ("just", "performance-capture", str(owner), "--retained-scratch")
-    with pytest.raises(ValueError, match="evidence manifest fields"):
-        candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["capture", *command[2:]]))
-    assert not (owner / "evidence.json").exists()
-    assert (reserved / "preparation.json").read_bytes() == original
-    manifest.write_bytes((completed / "evidence.json").read_bytes())
-    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["capture", *command[2:]]))
-    assert candidate.selected_owner(root) == owner
-    assert {p.name: p.read_bytes() for p in owner.iterdir()} == {p.name: p.read_bytes() for p in completed.iterdir()}
-
-
-@pytest.mark.parametrize("failure", ["replaced preparation", "registration failed"])
-def test_failed_acquisition_keeps_the_report_unpublished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
-    configure_git(tmp_path, monkeypatch)
-    root = fixture_checkout(tmp_path)
-    git(root, "tag", "v0.5.3", "v0.5.2")
-    calls = install_synthetic_criterion(root, monkeypatch)
-    monkeypatch.setattr(performance_release, "published_releases", lambda *_args, **_kwargs: (PublishedRelease("v0.5.2", datetime(2026, 10, 1, tzinfo=UTC)),))
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    performance_release.prepare_performance(root, settings)
-    scratch = root / settings.preparation
-    original = scratch.read_bytes()
-    owner = tmp_path / "independent owner"
-
-    def change_preparation(*_args: object, **_kwargs: object) -> None:
-        replacement = json.loads(original)
-        replacement["baseline"]["release"] = "v0.5.3"
-        scratch.write_bytes(deterministic_json(replacement))
-        assert performance_release.load_preparation(root, settings).identities["baseline"][0] == "v0.5.3"
-
-    def fail_registration(*_args: object) -> None:
-        message = "registration failed"
-        raise PermissionError(message)
-
-    if failure == "replaced preparation":
-        monkeypatch.setattr(dependency_provenance, "check_release_dependencies", change_preparation)
-        monkeypatch.setattr(candidate, "check_release_dependencies", change_preparation)
-    else:
-        monkeypatch.setattr(candidate, "remember_owner", fail_registration)
-    with pytest.raises((ValueError, PermissionError), match=r"preparation|registration failed"):
-        candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
-    assert not (root / "docs/performance/current.md").exists()
-    assert not (root / "docs/performance/runs/index.json").exists()
-    if failure == "registration failed":
-        assert (owner / "preparation.json").read_bytes() == original
-        assert (owner / "run.json").read_bytes() == (root / settings.payload).read_bytes()
-    else:
-        assert all("--save-baseline=retained" not in command for command in calls)
-
-
-def test_fresh_acquisition_can_retry_after_dependency_preflight_fails(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
-    root, completed = acquired
-    owner = completed.with_name("new owner")
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    original = (completed / "preparation.json").read_bytes()
-    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(original).current_revision)
-    scratch = root / settings.preparation
-    scratch.parent.mkdir(parents=True)
-    scratch.write_bytes(original)
-    calls = []
-
-    def fail_preflight(*_args: object, **_kwargs: object) -> None:
-        calls.append(None)
-        message = "missing dependency evidence"
-        raise ValueError(message)
-
-    monkeypatch.setattr(candidate, "check_release_dependencies", fail_preflight)
-    for _ in range(2):
-        with pytest.raises(ValueError, match="missing dependency evidence"):
-            candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
-        assert not owner.with_name(owner.name + ".pending").exists()
-    assert len(calls) == 2
-    pending = owner.with_name(owner.name + ".pending")
-    real_unlink = Path.unlink
-
-    def fail_cleanup(path: Path, *, missing_ok: bool = False) -> None:
-        if path == pending / "preparation.json":
-            message = "reservation is read-only"
-            raise PermissionError(message)
-        real_unlink(path, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", fail_cleanup)
-    with pytest.raises(ValueError, match="missing dependency evidence") as error:
-        candidate.acquire(root, owner, "target/checkpoint", resume=False, progress=ProgressReporter(mode="none"))
-    assert any(str(pending) in note and "reservation is read-only" in note for note in error.value.__notes__)
-    assert (pending / "preparation.json").read_bytes() == original
-
-
-def test_capture_preserves_conflicting_scratch_preparation(acquired: tuple[Path, Path]) -> None:
-    root, owner = acquired
-    original = (owner / "preparation.json").read_bytes()
-    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(original).current_revision)
-    settings = performance_release.load_performance_release(root, candidate.SETTINGS)
-    scratch = root / settings.preparation
-    scratch.parent.mkdir(parents=True)
-    conflicting = original + b"\r\n"
-    scratch.write_bytes(conflicting)
-    with pytest.raises(ValueError, match="independent preparation changed"):
-        candidate.capture(root, owner)
-    assert scratch.read_bytes() == conflicting
-    assert (owner / "preparation.json").read_bytes() == original
-    assert not any((root / path).exists() for path in (settings.payload, settings.manifest))
-
-
-def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(acquired: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
-    root, owner = acquired
-    original = {name: (owner / name).read_bytes() for name in ("run.json", "evidence.json", "policy.json", "publication.json")}
-    assert shared_main(["--root", str(root), "performance", "promote", "tooling/performance-report.toml", "--check"]) == 0
-    assert "Report inventory: current." in capsys.readouterr().out
     final = resolve_revision(root, "HEAD")
-    candidate.remember_owner(root, owner)
-    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["preflight", final]))
-    preflight = json.loads(capsys.readouterr().out)
-    assert preflight["schema"] == "research-repo-tools/candidate-preflight/v1"
-    assert preflight["commit"] == final
-    assert preflight["identity"] == parse_candidate_policy(original["policy.json"]).identity
-    assert "docs/performance/current.md" in preflight["changed_paths"]
-    assert not (owner / "final").exists()
-    candidate.run_owner_operation(root, candidate.argument_parser().parse_args(["verify"]))
-    selection = json.loads(capsys.readouterr().out)
-    accepted = Path(selection["acceptance"])
-    original_acceptance = accepted.read_bytes()
-    assert selection["sha256"] == hashlib.sha256(original_acceptance).hexdigest()
-    assert candidate.verify_existing(root, owner, "reviewed") == accepted
-    assert accepted.read_bytes() == original_acceptance
-    archive = candidate.archive(owner, final)
-    original_archive = archive.read_bytes()
-    assert candidate.archive(owner, final).read_bytes() == original_archive
-    policy = parse_candidate_policy((accepted.parent / "policy.json").read_bytes())
-    retained = verify_candidate_archive(archive, policy, accepted.read_bytes())
-    assert serialize_evidence(retained) == (original["run.json"], original["evidence.json"])
-    assert policy.candidate.revision != final
-    assert policy.commit == final
+    state = accept_original(root, owner, final)
+    check_benchmark(root, state, final, evidence_provider, monkeypatch)
     assert (root / "docs/performance/current.md").is_file()
     assert (root / "docs/assets/release-performance.csv").is_file()
     assert (root / "docs/assets/release-performance.svg").is_file()
-    assert {name: (owner / name).read_bytes() for name in original} == original
 
 
-def test_pending_sarif_check_blocks_first_acceptance(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_recover_promotion_from_the_original_raw_acquisition(acquired: tuple[Path, Path]) -> None:
     root, owner = acquired
-    commit_sha = resolve_revision(root, "HEAD")
-    provider = EvidenceProvider(commit_sha)
-    sarif = next(check for check in provider.checks if check["name"] == "Clippy SARIF Analysis")
-    sarif.update(status="in_progress", conclusion=None)
-    provider.install(monkeypatch)
-    with pytest.raises(RuntimeError, match="candidate verification failed"):
-        candidate.verify(root, owner)
-    assert "Clippy SARIF Analysis" in capsys.readouterr().err
-    assert not (candidate.final_directory(owner, commit_sha, "reviewed") / "acceptance.json").exists()
+    preparation = (owner / "preparation.json").read_bytes()
+    git(root, "checkout", "--quiet", "--detach", performance_release.parse_preparation(preparation).current_revision)
+    settings = performance_release.load_performance_release(root, SETTINGS)
+    scratch = root / settings.preparation
+    scratch.parent.mkdir(parents=True)
+    scratch.write_bytes(preparation)
+    (root / settings.payload).write_bytes((owner / "run.json").read_bytes())
+    original = (owner / "evidence.json").read_bytes()
+    manifest = root / settings.manifest
+    manifest.write_bytes(b"{}\n")
+    capture = ["--root", str(root), "performance", "capture", SETTINGS, "--release-intent", "--promote"]
+    assert shared_main(capture) == 1
+    assert not (root / "docs/performance/current.md").exists()
+    assert (owner / "evidence.json").read_bytes() == original
+    manifest.write_bytes(original)
+    assert shared_main(capture) == 0
+    assert (root / "docs/performance/current.md").is_file()
+    assert (owner / "evidence.json").read_bytes() == original
+
+
+def test_pending_sarif_check_blocks_first_acceptance(acquired: tuple[Path, Path], evidence_provider: EvidenceProvider) -> None:
+    root, _ = acquired
+    final = resolve_revision(root, "HEAD")
+    next(check for check in evidence_provider.checks if check["name"] == "Clippy SARIF Analysis").update(status="in_progress", conclusion=None)
+    assert shared_main(["--root", str(root), "release", "evidence", "accept"]) == 1
+    assert not (evidence_directory(root, REPOSITORY, "v0.5.42", final).parent / "acceptance.json").exists()
 
 
 def test_shared_tagger_leaves_ref_absent_until_dependency_preflight_passes(
@@ -657,34 +548,30 @@ def test_shared_tagger_leaves_ref_absent_until_dependency_preflight_passes(
 def test_real_candidate_rejects_changed_scientific_inputs_or_generated_report(
     acquired: tuple[Path, Path], changed: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    root, owner = acquired
+    root, _ = acquired
     path = root / changed
     with path.open("ab") as stream:
         stream.write(b"\n# changed input\n")
     final = commit(root)
     expected = "committed generated output differs" if changed == "docs/performance/current.md" else "performance-relevant or undeclared final-tree differences"
-    with pytest.raises(RuntimeError, match="candidate preflight failed"):
-        candidate.preflight(root, owner, final)
+    assert shared_main(["--root", str(root), "release", "workflow", "preflight"]) == 1
     diagnostic = capsys.readouterr().err
     assert expected in diagnostic
     assert changed in diagnostic
-    assert not (owner / "final").exists()
-    if changed == "docs/performance/current.md":
-        assert shared_main(["--root", str(root), "performance", "promote", "tooling/performance-report.toml", "--check"]) == 1
-    with pytest.raises(RuntimeError, match="candidate verification failed"):
-        candidate.verify(root, owner)
-    diagnostic = capsys.readouterr().err
-    assert expected in diagnostic
-    assert changed in diagnostic
-    assert not (owner / "final" / final / "reviewed/acceptance.json").exists()
+    assert not (evidence_directory(root, REPOSITORY, "v0.5.42", final).parent / "acceptance.json").exists()
 
 
 def test_preflight_reproduces_committed_readme_csv_from_original_acquisition(acquired: tuple[Path, Path]) -> None:
-    root, owner = acquired
+    root, _ = acquired
+    # Run the repository recipe with the installed interpreter on the disposable checkout.
+    source = run_command("just", ["--show", "_release-readme-check"], cwd=ROOT).stdout
+    script = textwrap.dedent(source.split("_release-readme-check:\n")[1])
+    assert run_command(sys.executable, ["-I", "-c", script], cwd=root, check=False).returncode == 0
     (root / "docs/assets/release-performance.csv").write_bytes(b"stale CSV\n")
-    with pytest.raises(ValueError, match=r"README publication differs.*docs/assets/release-performance\.csv"):
-        candidate.preflight(root, owner, commit(root))
-    assert not (owner / "final").exists()
+    commit(root)
+    result = run_command(sys.executable, ["-I", "-c", script], cwd=root, check=False)
+    assert result.returncode == 1
+    assert "docs/assets/release-performance.csv" in result.stderr
 
 
 def test_active_inventory_rejects_malformed_retained_manifest(acquired: tuple[Path, Path]) -> None:
