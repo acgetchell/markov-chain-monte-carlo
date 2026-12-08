@@ -131,7 +131,8 @@ just performance-release
 ```
 
 Review both counterbalanced trials across all 22 stepping workloads. Keep the original preparation, checkpoint and raw samples.
-Record and back up `../release-handoffs/acgetchell/markov-chain-monte-carlo/$TAG/acquisition/`.
+Record and back up the acquisition directory. Its default is `../release-handoffs/acgetchell/markov-chain-monte-carlo/$TAG/acquisition/`.
+If `RRT_RELEASE_ACQUISITION` selects a custom owner, record that absolute path and export it again in each new shell.
 [Benchmark protocol](BENCHMARKING.md#release-preparation-and-readme-publication).
 
 [Resume the original acquisition](RECOVERING_RELEASES.md#recover-the-benchmark-acquisition).

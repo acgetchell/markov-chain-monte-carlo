@@ -31,7 +31,7 @@ WORKFLOW = ROOT / ".github/workflows/prepare-release.yml"
 def test_recipes_select_the_shared_locked_controller(recipe: str, operation: str, arguments: list[str]) -> None:
     command = dry_run(ROOT, recipe, arguments).stderr
     assert "release-run --exec-uv " in command
-    assert ".controllers/" in command
+    assert ".controllers/" in command.replace("\\", "/")
     assert "--locked --active --only-group tooling" in command
     assert f"release {operation}" in command
 
@@ -80,21 +80,29 @@ def test_publication_event_and_registry_dispatch_bind_the_original_receipts() ->
     assert policy["native-policy"] == "tooling/release-evidence.toml"
 
 
-@pytest.mark.parametrize("outcome", ["uploaded", "retried", "lost-response", "different", "absent"])
-def test_retention_reconciles_only_original_receipt_bytes(tmp_path: Path, outcome: str) -> None:
+@pytest.mark.parametrize(
+    ("outcome", "downloads", "status"),
+    [("uploaded", 0, 0), ("retried", 0, 0), ("lost-response", 1, 0), ("transient", 2, 0), ("different", 1, 1), ("absent", 3, 1)],
+)
+def test_retention_reconciles_only_original_receipt_bytes(tmp_path: Path, outcome: str, downloads: int, status: int) -> None:
     workflow = yaml.safe_load((WORKFLOW.parent / "verify-release.yml").read_bytes())
-    retain = workflow["jobs"]["published-release"]["steps"][-1]["run"]
+    retain = workflow["jobs"]["published-release"]["steps"][-1]
+    assert 0 < retain["timeout-minutes"] <= 3
     receipt = tmp_path / "published-release.json"
     receipt.write_bytes(b'{"release_id":42}\n')
-    if outcome in {"lost-response", "different"}:
-        retained = tmp_path / "retained-receipt"
-        retained.mkdir()
-        (retained / receipt.name).write_bytes(receipt.read_bytes() if outcome == "lost-response" else b"other")
-    provider = """gh() {
-        [[ "$OUTCOME" != uploaded && "$OUTCOME" != retried ]] || return 91
+    provider = """RUNNER_TEMP=$PWD
+    calls=0
+    sleep() { :; }
+    gh() {
+        calls=$((calls + 1))
         [[ "$#" == 9 && "${*:1:5}" == "run download 123 --repo acgetchell/markov-chain-monte-carlo" ]] || return 92
-        [[ "${*:6}" == "--name published-release-123-1 --dir $RUNNER_TEMP/retained-receipt" ]] || return 92
-        [[ "$OUTCOME" != absent ]] || return 93
+        [[ "${*:6:3}" == "--name published-release-123-1 --dir" && -d "$9" && ! -e "$9/published-release.json" ]] || return 92
+        case "$OUTCOME" in
+            transient) if [[ "$calls" == 1 ]]; then echo partial > "$9/published-release.json"; return 93; fi ;;
+            different) printf other > "$9/published-release.json"; return 0 ;;
+            absent) return 93 ;;
+        esac
+        cp published-release.json "$9/"
     }
 """
     env = os.environ | {
@@ -102,12 +110,12 @@ def test_retention_reconciles_only_original_receipt_bytes(tmp_path: Path, outcom
         "GITHUB_REPOSITORY": "acgetchell/markov-chain-monte-carlo",
         "GITHUB_RUN_ID": "123",
         "GITHUB_RUN_ATTEMPT": "1",
-        "RUNNER_TEMP": tmp_path.as_posix(),
         "UPLOAD": "success" if outcome == "uploaded" else "failure",
         "RETRY": {"uploaded": "skipped", "retried": "success"}.get(outcome, "failure"),
     }
-    result = run_command("bash", ["-euc", provider + retain], cwd=tmp_path, env=env, check=False)
-    assert result.returncode == {"different": 1, "absent": 93}.get(outcome, 0), result.stderr
+    result = run_command("bash", ["-euc", provider + retain["run"]], cwd=tmp_path, env=env, check=False)
+    assert result.returncode == status, result.stderr
+    assert len(list(tmp_path.glob("retained-receipt.*"))) == downloads
 
 
 def test_dependency_audit_push_checks_branches_while_release_preparation_checks_tags() -> None:

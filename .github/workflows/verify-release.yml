@@ -66,6 +66,7 @@ jobs:
         with: *original-receipt
       - name: Retain published release receipt
         shell: bash
+        timeout-minutes: 3
         env:
           UPLOAD: ${{ steps.upload.outcome }}
           RETRY: ${{ steps.retry.outcome }}
@@ -74,6 +75,14 @@ jobs:
           set -euo pipefail
           if [[ "$UPLOAD" == success || "$RETRY" == success ]]; then exit 0; fi
           # An upload may have stored the original artifact before its response was lost.
-          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name "published-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --dir "$RUNNER_TEMP/retained-receipt"
-          cmp "$RUNNER_TEMP/published-release.json" "$RUNNER_TEMP/retained-receipt/published-release.json"
+          for attempt in 1 2 3; do
+            destination=$(mktemp -d "$RUNNER_TEMP/retained-receipt.XXXXXX")
+            if gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --name "published-release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --dir "$destination"; then
+              cmp "$RUNNER_TEMP/published-release.json" "$destination/published-release.json"
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep 5; fi
+          done
+          echo 'Could not retrieve the original published release receipt.' >&2
+          exit 1

@@ -1,7 +1,8 @@
 # Recovering an unfinished release
 
-Restore the original checkout and `TAG` in the new shell. Run `just release-status` to locate the acquisition, commit-scoped records and original workflow
-receipts. For an uncertain write, check the recorded identity against the provider before retrying.
+Restore the original checkout and `TAG` in the new shell. Use the acquisition directory recorded at
+[benchmark acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks), including its `RRT_RELEASE_ACQUISITION` override if set.
+Run `just release-status` to locate the commit directory and its workflow receipts. For an uncertain write, check the recorded identity against the provider.
 
 ## Choose a recovery path
 
@@ -66,9 +67,22 @@ Read `just release-status` at the measured revision. Check the recorded identiti
 partially completed pair, return to [benchmark acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) using `just performance-release --resume`. It
 reuses the completed measurements. If the raw run and manifest already exist, go directly to [report promotion](#recover-report-promotion).
 
-If HEAD or a correctness input changed, retain the old acquisition and its independent backup. Start a fresh acquisition for the corrected candidate with
-distinct owner, checkpoint and raw paths. Preserve the original paired evidence for comparison.
-[Benchmark preparation and recovery](BENCHMARKING.md#release-preparation-and-readme-publication).
+If HEAD or a correctness input changed, verify the independent backup of the previously recorded acquisition directory. Preserve any promoted
+outputs with the old candidate. From the corrected release checkout, archive the old scratch directory under a unique sibling of the checkout. This
+preserves its preparation, checkpoint and raw files together and frees the paths declared in `tooling/performance-release.toml`.
+
+```bash
+RECOVERY=$(mktemp -d "$(cd .. && pwd -P)/mcmc-acquisition.XXXXXX") &&
+  { test ! -d target/bench-reports || mv target/bench-reports "$RECOVERY/previous-bench-reports"; } &&
+  export RRT_RELEASE_ACQUISITION="$RECOVERY/acquisition" &&
+  just performance-release
+```
+
+Save the absolute value of `RRT_RELEASE_ACQUISITION` in the release tracker and export it again in each new shell. The fresh run creates that owner
+and writes the corrected checkpoint and raw pair under `target/bench-reports/`. If interrupted, resume
+[this acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) with `just performance-release --resume`. Keep the same owner for
+[promotion](#recover-report-promotion), [committed preflight (1.17)](RELEASING.md#117-verify-the-committed-benchmark-evidence)
+and [signed acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence).
 
 ## Recover report promotion
 
@@ -246,8 +260,13 @@ The command checks that run’s original inputs against the journal. If multiple
 Its `run` field is the original integer ID and `request_sha256` hashes the exact request bytes. For a confirmed provider rejection before run creation,
 see [rejected dispatches](#retry-a-rejected-dispatch).
 
-Return to [benchmark verification (2.10)](RELEASING.md#210-wait-for-benchmark-verification) on the recovered run. If verification failed, compare the crate with
-the signed manifest and the archive, policy and acceptance with the staged transfer. Resolve differences before draft review.
+Return to [benchmark verification (2.10)](RELEASING.md#210-wait-for-benchmark-verification) on the recovered run. If verification failed, compare the crate
+with the signed manifest and the archive, policy and acceptance with the staged transfer. Preserve any conflicting evidence for investigation.
+
+If the original run ended in failure, cancellation or timeout with matching inputs, hold draft review and publication. Save the run ID, attempt, logs, both
+dispatch records and the unchanged draft and signed handoff. RRT 0.3.6 binds review and publication to attempt 1 of that run. Reopening the dispatch returns
+its existing receipt, and a GitHub rerun increments the attempt. Keep the original journal in place while the shared controller's recovery is tracked in
+[RRT #351](https://github.com/acgetchell/research-repo-tools/issues/351).
 [Benchmark receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
 
 ## Recover draft inspection and review
@@ -281,8 +300,9 @@ Keep the immutable release and hold dispatch if the original event is unavailabl
 A later attempt cannot supply the first attempt’s approval. Once the receipt verifies,
 [confirm Trusted Publishing (2.15)](RELEASING.md#215-confirm-cratesio-trusted-publishing).
 
-If verification passed and receipt upload failed, the job retries once in the same attempt. After an uncertain response it compares the stored receipt with the
-original bytes. If retention still fails, hold crates.io dispatch and keep the original run, release ID, tag, commit, artifact metadata and signed handoff.
+If verification passed and receipt upload failed, the job retries the upload once in the same attempt. After an uncertain response it tries up to three
+downloads into fresh directories. A successful download must match the original bytes. If retention still fails, hold crates.io dispatch and keep the
+original run, release ID, tag, commit, artifact metadata and signed handoff.
 Recovery after that attempt has ended is tracked in [RRT #352](https://github.com/acgetchell/research-repo-tools/issues/352).
 
 ## Recover the publisher registration

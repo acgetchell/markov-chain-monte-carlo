@@ -233,12 +233,41 @@ def test_protected_publisher_reproduces_verified_bytes_before_authentication() -
     auth = next(i for i, step in enumerate(steps) if step.get("id") == "auth")
     before = "\n".join(step.get("run", "") for step in steps[:auth])
     assert before.index("cargo package --no-verify") < before.index("release workflow check-dispatch") < before.index('sha256sum "$RUNNER_TEMP/candidate')
-    assert "sha256sum --check --status" in before
+    assert steps[auth - 1]["env"]["RELEASE_TAG"] == "${{ inputs.tag }}"
+    assert steps[auth - 1]["run"] == 'research-repo-tools release registry "$RELEASE_TAG" --expect absent'
     assert re.fullmatch(r"rust:[0-9.]+-bookworm@sha256:[0-9a-f]{64}", publish["env"]["UPLOAD_IMAGE"])
     assert "dst=/source,readonly" in steps[auth + 1]["run"]
     assert 'CARGO_REGISTRY_TOKEN "$UPLOAD_IMAGE" cargo publish --locked --no-verify' in steps[auth + 1]["run"]
     assert "steps.auth.outcome == 'success'" in steps[auth + 2]["if"]
     assert "--require-crate-asset" in steps[auth + 2]["run"]
+
+
+@pytest.mark.parametrize("image_archive", [b"signed crate", b"different crate"])
+def test_upload_image_must_reproduce_the_signed_archive(tmp_path: Path, image_archive: bytes) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_bytes())
+    steps = workflow["jobs"]["publish"]["steps"]
+    compare = next(step["run"] for step in steps if step.get("name") == "Compare the upload image archive with the verified signed crate")
+    crate = "markov-chain-monte-carlo-0.5.4.crate"
+    for directory, content in (("candidate", b"signed crate"), ("image", image_archive)):
+        package = tmp_path / directory / "package"
+        package.mkdir(parents=True)
+        (package / crate).write_bytes(content)
+    (tmp_path / "event.json").write_bytes(json.dumps({"inputs": {"transfer": json.dumps({"target": {}})}}).encode())
+    # Execute both workflow shells with the two package files standing in for native and container Cargo output.
+    fixture = """RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD GITHUB_EVENT_PATH=event.json RELEASE_TAG=v0.5.4 UPLOAD_IMAGE=fixture-image
+    cargo() { [[ "$*" == 'package --locked --no-verify --package markov-chain-monte-carlo' ]]; }
+    export -f cargo
+    docker() {
+        while [[ "$#" -gt 0 && "$1" != "$UPLOAD_IMAGE" ]]; do
+            case "$1" in EXPECTED_SHA=*) export EXPECTED_SHA="${1#*=}" ;; CRATE=*) export CRATE="${1#*=}" ;; esac
+            shift
+        done
+        shift
+        CARGO_TARGET_DIR="$PWD/image" "$@"
+    }
+"""
+    result = run_command("bash", ["-euc", fixture + compare], cwd=tmp_path, check=False)
+    assert (result.returncode == 0) == (image_archive == b"signed crate"), result.stderr
 
 
 @pytest.mark.parametrize("failure", ["pending", "failed", "provider", "commit", "ambiguous"])

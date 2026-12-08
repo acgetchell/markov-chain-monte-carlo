@@ -161,10 +161,13 @@ two paired trials using the current public stepping harness, with a minimum rele
 native gate, and retains 100 samples per case, mean/median intervals and raw Criterion files. Fixture setup stays outside timing according to the
 harness's steady-state and fresh-batch contracts. Changed source or harness identities require fresh preparation and acquisition.
 
-The release-intent commands verify published dependency provenance. Resume incomplete measurements with `just performance-release --resume` and the original
-checkpoint. After measurement, recover capture or promotion with `just performance capture tooling/performance-release.toml --release-intent --promote`. The
-shared runner validates source, harness, host, inventory and schedule before timing. It preserves completed pairs and reacquires the interrupted pair in its
-declared order. Use the retained report and README commands for rendering retries after successful acquisition.
+Release-intent preparation and measurement each verify published dependency provenance. Resume incomplete measurements with `just performance-release --resume`
+and the original checkpoint. The shared runner validates source, harness, host, inventory and schedule before timing. It preserves completed pairs and
+reacquires the interrupted pair in its declared order.
+
+After measurement, `just performance capture tooling/performance-release.toml --release-intent --promote` selects the acquisition owner, validates the
+retained measurements and retries promotion. Run `just release-dependencies` for a fresh provenance check. Use the retained report and README commands for
+rendering retries after successful acquisition.
 
 `tooling/benchmark.toml` defines local comparisons and single-tag baselines. Release attachment derives the accepted Step 1 archive.
 For new publication, `tooling/performance-publication.toml` selects trial 1 and all 13 unthinned stepping, sampler and observation workflows regardless

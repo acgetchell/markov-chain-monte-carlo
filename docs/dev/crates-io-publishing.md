@@ -13,7 +13,7 @@ settings evidence. See [RELEASING.md](../RELEASING.md) for the procedure and
 | GitHub owner/repository | `acgetchell/markov-chain-monte-carlo` |
 | Workflow filename | `publish-crates.yml` |
 | Deployment environment | `crates-io` |
-| Trigger | Explicit maintainer dispatch at the published stable tag, with candidate and acceptance inputs |
+| Trigger | `just release-upload "$TAG"` dispatches the workflow at the published stable tag with the reviewed `tag`, `transfer` and `proof` inputs |
 | Deployment refs | Selected tag patterns, `v*`; shared gate rejects noncanonical stable tags |
 | Approval | Required maintainer reviewer before registry upload; disable administrator bypass |
 | OIDC permission | `id-token: write` on the upload job only |
@@ -93,8 +93,8 @@ receipt and the reviewed transfer to the protected workflow dispatch. Both the a
 
 The read-only job dry-runs Cargo publication and verifies the reproduced archive. After approval, the publisher authenticates the original runtime and dispatch
 attempt, reproduces the crate, and checks its bytes against the signed archive and registry absence. It compares the same archive with a package made inside the
-digest-pinned upload image. Only then does it obtain the short-lived token and run `cargo publish --locked --no-verify` in a fresh container with a read-only
-source mount.
+digest-pinned upload image and checks registry absence again immediately before obtaining the short-lived token. It runs `cargo publish --locked --no-verify`
+in a fresh container with a read-only source mount.
 
 The workflow serializes uploads for the crate and checks the registry checksum even after Cargo reports an upload timeout. To resume, use the retained
 deployment or verify the already published version against the immutable crate.
