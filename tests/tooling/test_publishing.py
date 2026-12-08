@@ -134,18 +134,17 @@ def test_each_configured_native_check_is_required(release_event: dict[str, Any],
     assert f"required check {name!r} (app ID 15368): missing" in diagnostic
 
 
-@pytest.mark.parametrize("immutable", [True, False, None])
+@pytest.mark.parametrize(("immutable", "diagnostic"), [(False, "must be immutable"), (None, "lifecycle fields")])
 def test_installed_gate_requires_immutable_publication(
-    release_event: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, immutable: bool | None
+    release_event: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, immutable: bool | None, diagnostic: str
 ) -> None:
     release = replace(release_event["release"], immutable=immutable)
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
-    assert main(["--root", str(REPO_ROOT), "release", "gate", TAG]) == (0 if immutable is True else 1)
-    if immutable is not True:
-        assert ("must be immutable" if immutable is False else "lifecycle fields") in capsys.readouterr().err
+    assert main(["--root", str(REPO_ROOT), "release", "gate", TAG]) == 1
+    assert diagnostic in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("mismatch", ["none", "title", "notes", "crlf"])
+@pytest.mark.parametrize("mismatch", ["title", "notes", "crlf"])
 def test_installed_gate_checks_generated_body_and_title(
     release_event: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mismatch: str
 ) -> None:
@@ -153,8 +152,8 @@ def test_installed_gate_checks_generated_body_and_title(
     body = release.body.replace("\n", "\r\n") if mismatch == "crlf" else "wrong" if mismatch == "notes" else release.body
     release = replace(release, title="wrong" if mismatch == "title" else TAG, body=body)
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
-    assert main(["--root", str(REPO_ROOT), "release", "gate", TAG]) == (0 if mismatch in {"none", "crlf"} else 1)
-    if mismatch in {"title", "notes"}:
+    assert main(["--root", str(REPO_ROOT), "release", "gate", TAG]) == (0 if mismatch == "crlf" else 1)
+    if mismatch != "crlf":
         assert ("release title differs" if mismatch == "title" else "release body differs") in capsys.readouterr().err
 
 

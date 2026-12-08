@@ -337,7 +337,15 @@ def retained_acquisition(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path
 
 
 @pytest.fixture
-def acquired(retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+def evidence_provider(retained_acquisition: tuple[Path, Path]) -> EvidenceProvider:
+    root, _ = retained_acquisition
+    return EvidenceProvider(resolve_revision(root, "HEAD"))
+
+
+@pytest.fixture
+def acquired(
+    retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence_provider: EvidenceProvider
+) -> tuple[Path, Path]:
     """Copy the checkout and owner for one test, omitting target and substituting provider responses.
 
     Discovery and timing are disabled so recovery must use retained evidence.
@@ -348,7 +356,7 @@ def acquired(retained_acquisition: tuple[Path, Path], tmp_path: Path, monkeypatc
     owner = shutil.copytree(record, acquisition_directory(root, REPOSITORY, "v0.5.42"))
     monkeypatch.setattr(dependency_provenance, "check_release_dependencies", lambda *_args, **_kwargs: ())
     forbid_acquisition(monkeypatch)
-    EvidenceProvider(resolve_revision(root, "HEAD")).install(monkeypatch)
+    evidence_provider.install(monkeypatch)
     return root, owner
 
 
@@ -379,13 +387,13 @@ def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvi
             assert status == 0, errors.getvalue()
 
 
-def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(
+    acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, evidence_provider: EvidenceProvider
+) -> None:
     root, owner = acquired
     final = resolve_revision(root, "HEAD")
-    provider = EvidenceProvider(final)
-    provider.install(monkeypatch)
     state = accept_original(root, owner, final)
-    check_benchmark(root, state, final, provider, monkeypatch)
+    check_benchmark(root, state, final, evidence_provider, monkeypatch)
     assert (root / "docs/performance/current.md").is_file()
     assert (root / "docs/assets/release-performance.csv").is_file()
     assert (root / "docs/assets/release-performance.svg").is_file()
@@ -413,12 +421,10 @@ def test_recover_promotion_from_the_original_raw_acquisition(acquired: tuple[Pat
     assert (owner / "evidence.json").read_bytes() == original
 
 
-def test_pending_sarif_check_blocks_first_acceptance(acquired: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pending_sarif_check_blocks_first_acceptance(acquired: tuple[Path, Path], evidence_provider: EvidenceProvider) -> None:
     root, _ = acquired
     final = resolve_revision(root, "HEAD")
-    provider = EvidenceProvider(final)
-    next(check for check in provider.checks if check["name"] == "Clippy SARIF Analysis").update(status="in_progress", conclusion=None)
-    provider.install(monkeypatch)
+    next(check for check in evidence_provider.checks if check["name"] == "Clippy SARIF Analysis").update(status="in_progress", conclusion=None)
     assert shared_main(["--root", str(root), "release", "evidence", "accept"]) == 1
     assert not (evidence_directory(root, REPOSITORY, "v0.5.42", final).parent / "acceptance.json").exists()
 

@@ -1,5 +1,6 @@
 """ESS evidence integrity checks, independent of the historical oracle environment."""
 
+import hashlib
 import json
 import math
 import runpy
@@ -123,7 +124,7 @@ def test_plot_cli_reports_input_errors_on_stderr(
 ) -> None:
     namespace = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))
     main_globals = namespace["main"].__globals__
-    reference = namespace["REFERENCE"]
+    reference = namespace["VERSIONS"]
     monkeypatch.setattr(main_globals["platform"], "python_version", lambda: reference["python"])
     monkeypatch.setitem(main_globals, "version", lambda name: reference[name])
     report = tmp_path / "report with spaces.json"
@@ -249,6 +250,14 @@ def test_plot_fixture_preserves_exact_prefix_inputs_and_evidence(draw_count: int
             assert all(len(chain) == draw_count for chain in case["chains"])
     expected = [(case["name"], prefix) for case in saved["cases"] for prefix in case["prefixes"]]
     calls = []
+    source_bytes = (json.dumps(source) + "\r\n").encode("utf-8")
+    reads = 0
+
+    def read_source(path: Path) -> bytes:
+        nonlocal reads
+        assert path == FIXTURES / "ess.json"
+        reads += 1
+        return source_bytes if reads == 1 else source_bytes + b"\n"
 
     def reference(chains: list[list[float]]) -> dict[str, Any]:
         name, prefix = expected[len(calls)]
@@ -256,9 +265,12 @@ def test_plot_fixture_preserves_exact_prefix_inputs_and_evidence(draw_count: int
         calls.append(chains)
         return {key: deepcopy(value) for key, value in prefix.items() if key != "draws_per_chain"}
 
-    monkeypatch.setattr(Path, "read_bytes", lambda _path: json.dumps(source).encode("utf-8"))
+    monkeypatch.setattr(Path, "read_bytes", read_source)
     monkeypatch.setitem(namespace["fixture"].__globals__, "reference", reference)
-    assert namespace["fixture"]() == saved
+    generated = namespace["fixture"]()
+    assert reads == 1
+    saved["reference"]["source_sha256"] = hashlib.sha256(source_bytes).hexdigest()
+    assert generated == saved
     assert len(calls) == len(expected)
 
 
@@ -425,6 +437,14 @@ def test_exported_report_verification_checks_every_prefix(report_verifier: tuple
     assert capsys.readouterr().out == "Verified exported ranks and precision: independent\n"
 
 
+@pytest.mark.parametrize("version", [1, 2.0])
+def test_exported_report_requires_integer_schema_two(report_verifier: tuple[Any, dict[str, Any]], version: object) -> None:
+    verify, report = report_verifier
+    report["schema_version"] = version
+    with pytest.raises(ValueError, match="Unsupported plot report schema"):
+        verify(report)
+
+
 @pytest.mark.parametrize("change", ["absent", "null", "reversed", "shifted", "truncated", "nonfinite"])
 def test_exported_report_rejects_invalid_quantile_intervals(report_verifier: tuple[Any, dict[str, Any]], change: str) -> None:
     """Changing the order statistics must fail even when the reported MCSE stays correct."""
@@ -461,7 +481,7 @@ def test_plot_report_cli_handles_json_structures(
     verify, report = report_verifier
     namespace = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))
     main_globals = namespace["main"].__globals__
-    reference = namespace["REFERENCE"]
+    reference = namespace["VERSIONS"]
     monkeypatch.setattr(main_globals["platform"], "python_version", lambda: reference["python"])
     monkeypatch.setitem(main_globals, "version", lambda name: reference[name])
     monkeypatch.setitem(main_globals, "verify_report", verify)
@@ -505,7 +525,6 @@ def test_plot_report_cli_handles_json_structures(
 @pytest.mark.parametrize(
     ("corruption", "message"),
     [
-        ("schema", "Unsupported plot report"),
         ("no_runs", "nonempty uniquely identified runs"),
         ("no_prefixes", "nonempty positive prefix inventory"),
         ("unordered_prefixes", "unique and increasing"),
@@ -525,9 +544,7 @@ def test_exported_report_verification_rejects_incomplete_or_inconsistent_evidenc
     verify, report = report_verifier
     run = report["runs"][0]
     prefix = run["prefixes"][0]
-    if corruption == "schema":
-        report["schema_version"] = 1
-    elif corruption == "no_runs":
+    if corruption == "no_runs":
         report["runs"] = []
     elif corruption == "no_prefixes":
         report["prefixes"] = []
