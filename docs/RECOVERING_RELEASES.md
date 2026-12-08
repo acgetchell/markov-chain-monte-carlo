@@ -281,6 +281,10 @@ Keep the immutable release and hold dispatch if the original event is unavailabl
 A later attempt cannot supply the first attempt’s approval. Once the receipt verifies,
 [confirm Trusted Publishing (2.15)](RELEASING.md#215-confirm-cratesio-trusted-publishing).
 
+If verification passed and receipt upload failed, the job retries once in the same attempt. After an uncertain response it compares the stored receipt with the
+original bytes. If retention still fails, hold crates.io dispatch and keep the original run, release ID, tag, commit, artifact metadata and signed handoff.
+Recovery after that attempt has ended is tracked in [RRT #352](https://github.com/acgetchell/research-repo-tools/issues/352).
+
 ## Recover the publisher registration
 
 Compare the crate’s registration on crates.io and GitHub’s deployment environment with the [repository’s publisher settings](dev/crates-io-publishing.md).
@@ -313,6 +317,11 @@ Wait for [verification on the new attempt (2.17)](RELEASING.md#217-wait-for-regi
 If every previous attempt failed `verify` and skipped `publish`, restore the failed prerequisite. With the exact version confirmed absent, supply the
 latest failed run’s ID to `just release-upload "$TAG" "$FAILED_RUN_ID"`. RRT checks the run history and registry absence before requesting a new dispatch.
 For an explicit rejection before GitHub created a run, follow [rejected dispatches](#retry-a-rejected-dispatch).
+
+If `verify` was canceled or timed out before any publisher started, inspect the job conclusions for every attempt and the exact registry version.
+If the version is present, [verify its checksum (2.20)](RELEASING.md#220-verify-the-registry-checksum). If it is absent and every publisher was skipped,
+hold the upload and retain the original dispatch inputs, run ID and attempt history for the RRT maintainer. RRT 0.3.6 requires a failed verifier for a
+replacement dispatch or a previously started publisher for a same-run retry.
 
 ### Retry a rejected dispatch
 

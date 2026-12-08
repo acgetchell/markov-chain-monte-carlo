@@ -33,6 +33,9 @@ def test_release_recipe_stops_on_failure_without_publishing_readme(tmp_path: Pat
     """Execute the real Bash recipe with a bounded CLI substitute, never fetching or timing."""
     root = tmp_path / "release with spaces"
     root.mkdir()
+    readme = root / "README.md"
+    original = b"# Release fixture\r\n"
+    readme.write_bytes(original)
     directory = tmp_path / "fixture bin"
     directory.mkdir()
     launcher = directory / "uv"
@@ -80,3 +83,4 @@ def test_release_recipe_stops_on_failure_without_publishing_readme(tmp_path: Pat
         expected.append(["release", *selection, *(["--resume"] if mode == "resume" else [])])
     assert phases == expected
     assert result.returncode == (0 if failed_phase == "none" else 7), result.stderr
+    assert readme.read_bytes() == original

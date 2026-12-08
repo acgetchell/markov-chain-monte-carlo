@@ -1,11 +1,13 @@
 """Check the installed release controller against MCMC's deployed workflow contracts."""
 
+import os
 import tomllib
 from pathlib import Path
 
 import pytest
 import yaml
 from research_repo_tools.just_inspect import dry_run
+from research_repo_tools.process import run_command
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/prepare-release.yml"
@@ -61,11 +63,51 @@ def test_publication_event_and_registry_dispatch_bind_the_original_receipts() ->
     verifier = event["jobs"]["published-release"]
     assert verifier["runs-on"] == "ubuntu-24.04"
     assert any("release workflow event-receipt" in step.get("run", "") for step in verifier["steps"])
-    assert verifier["steps"][-1]["with"]["name"] == "published-release-${{ github.run_id }}-${{ github.run_attempt }}"
+    upload, retry, retain = verifier["steps"][-3:]
+    assert upload["with"]["name"] == "published-release-${{ github.run_id }}-${{ github.run_attempt }}"
+    assert upload["with"]["path"] == "${{ runner.temp }}/published-release.json"
+    assert upload["with"]["overwrite"] is False
+    assert retry["with"] == upload["with"]
+    assert retry["uses"] == upload["uses"]
+    assert retry["if"] == "steps.upload.outcome == 'failure'"
+    assert upload["continue-on-error"] is retry["continue-on-error"] is True
+    assert retain["name"] == "Retain published release receipt"
+    assert retain["env"]["UPLOAD"] == "${{ steps.upload.outcome }}"
+    assert retain["env"]["RETRY"] == "${{ steps.retry.outcome }}"
     for workflow, inputs in ((benchmark, {"tag", "transfer", "digest"}), (registry, {"tag", "transfer", "proof"})):
         assert set(workflow[True]["workflow_dispatch"]["inputs"]) == inputs
     assert policy["benchmark-asset"] == "markov-chain-monte-carlo-v{version}-criterion-baseline.tar.gz"
     assert policy["native-policy"] == "tooling/release-evidence.toml"
+
+
+@pytest.mark.parametrize("outcome", ["uploaded", "retried", "lost-response", "different", "absent"])
+def test_retention_reconciles_only_original_receipt_bytes(tmp_path: Path, outcome: str) -> None:
+    workflow = yaml.safe_load((WORKFLOW.parent / "verify-release.yml").read_bytes())
+    retain = workflow["jobs"]["published-release"]["steps"][-1]["run"]
+    receipt = tmp_path / "published-release.json"
+    receipt.write_bytes(b'{"release_id":42}\n')
+    if outcome in {"lost-response", "different"}:
+        retained = tmp_path / "retained-receipt"
+        retained.mkdir()
+        (retained / receipt.name).write_bytes(receipt.read_bytes() if outcome == "lost-response" else b"other")
+    provider = """gh() {
+        [[ "$OUTCOME" != uploaded && "$OUTCOME" != retried ]] || return 91
+        [[ "$#" == 9 && "${*:1:5}" == "run download 123 --repo acgetchell/markov-chain-monte-carlo" ]] || return 92
+        [[ "${*:6}" == "--name published-release-123-1 --dir $RUNNER_TEMP/retained-receipt" ]] || return 92
+        [[ "$OUTCOME" != absent ]] || return 93
+    }
+"""
+    env = os.environ | {
+        "OUTCOME": outcome,
+        "GITHUB_REPOSITORY": "acgetchell/markov-chain-monte-carlo",
+        "GITHUB_RUN_ID": "123",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "RUNNER_TEMP": tmp_path.as_posix(),
+        "UPLOAD": "success" if outcome == "uploaded" else "failure",
+        "RETRY": {"uploaded": "skipped", "retried": "success"}.get(outcome, "failure"),
+    }
+    result = run_command("bash", ["-euc", provider + retain], cwd=tmp_path, env=env, check=False)
+    assert result.returncode == {"different": 1, "absent": 93}.get(outcome, 0), result.stderr
 
 
 def test_dependency_audit_push_checks_branches_while_release_preparation_checks_tags() -> None:
