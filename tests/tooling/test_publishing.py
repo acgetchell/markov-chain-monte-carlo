@@ -255,6 +255,10 @@ def test_upload_image_must_reproduce_the_signed_archive(tmp_path: Path, image_ar
     (tmp_path / "event.json").write_bytes(json.dumps({"inputs": {"transfer": json.dumps({"target": {}})}}).encode())
     # Execute both workflow shells with the two package files standing in for native and container Cargo output.
     fixture = """RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD GITHUB_EVENT_PATH=event.json RELEASE_TAG=v0.5.4 UPLOAD_IMAGE=fixture-image
+    if [[ "$OSTYPE" == darwin* ]]; then
+        sha256sum() { /usr/bin/shasum -a 256 "$@"; }
+        export -f sha256sum
+    fi
     cargo() { [[ "$*" == 'package --locked --no-verify --package markov-chain-monte-carlo' ]]; }
     export -f cargo
     docker() {

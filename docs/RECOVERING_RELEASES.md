@@ -67,19 +67,30 @@ Read `just release-status` at the measured revision. Check the recorded identiti
 partially completed pair, return to [benchmark acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) using `just performance-release --resume`. It
 reuses the completed measurements. If the raw run and manifest already exist, go directly to [report promotion](#recover-report-promotion).
 
-If HEAD or a correctness input changed, verify the independent backup of the previously recorded acquisition directory. Preserve any promoted
-outputs with the old candidate. From the corrected release checkout, archive the old scratch directory under a unique sibling of the checkout. This
-preserves its preparation, checkpoint and raw files together and frees the paths declared in `tooling/performance-release.toml`.
+If HEAD or a correctness input changed, preserve any promoted outputs and verify the backup of the previous acquisition owner if it exists. An interruption
+during timing can leave only the preparation and checkpoint. Keep those files for the old candidate. To start a corrected acquisition, select a fresh owner
+outside the checkout.
 
 ```bash
-RECOVERY=$(mktemp -d "$(cd .. && pwd -P)/mcmc-acquisition.XXXXXX") &&
-  { test ! -d target/bench-reports || mv target/bench-reports "$RECOVERY/previous-bench-reports"; } &&
+ROOT=$(git --no-pager rev-parse --show-toplevel) &&
+  RECOVERY=$(mktemp -d "$(dirname "$ROOT")/mcmc-acquisition.XXXXXX") &&
   export RRT_RELEASE_ACQUISITION="$RECOVERY/acquisition" &&
-  just performance-release
+  printf '%s\n' "$RRT_RELEASE_ACQUISITION"
 ```
 
-Save the absolute value of `RRT_RELEASE_ACQUISITION` in the release tracker and export it again in each new shell. The fresh run creates that owner
-and writes the corrected checkpoint and raw pair under `target/bench-reports/`. If interrupted, resume
+Record the printed absolute path in the release tracker **before moving scratch files or starting measurement**. In each new shell, export
+`RRT_RELEASE_ACQUISITION` with that saved value. Archive the old scratch directory once, preserving its preparation, checkpoint and any raw files together.
+
+```bash
+ROOT=$(git --no-pager rev-parse --show-toplevel) && cd "$ROOT" &&
+  ARCHIVE="$(dirname "${RRT_RELEASE_ACQUISITION:?Restore the recorded path}")/previous-bench-reports" &&
+  if test -d target/bench-reports; then
+    test ! -e "$ARCHIVE" && mv target/bench-reports "$ARCHIVE"
+  fi
+```
+
+Once the scratch paths are free, return to [acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) and run `just performance-release`.
+It creates the selected owner and writes the corrected checkpoint and raw pair under `target/bench-reports/`. If interrupted, resume
 [this acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) with `just performance-release --resume`. Keep the same owner for
 [promotion](#recover-report-promotion), [committed preflight (1.17)](RELEASING.md#117-verify-the-committed-benchmark-evidence)
 and [signed acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence).

@@ -93,6 +93,7 @@ def test_retention_reconciles_only_original_receipt_bytes(tmp_path: Path, outcom
     provider = """RUNNER_TEMP=$PWD
     calls=0
     sleep() { :; }
+    timeout() { [[ "$1" == 45s ]] || return 98; shift; "$@"; }
     gh() {
         calls=$((calls + 1))
         [[ "$#" == 9 && "${*:1:5}" == "run download 123 --repo acgetchell/markov-chain-monte-carlo" ]] || return 92
