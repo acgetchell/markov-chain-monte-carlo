@@ -71,6 +71,8 @@ def test_publication_event_and_registry_dispatch_bind_the_original_receipts() ->
     assert retry["uses"] == upload["uses"]
     assert retry["if"] == "steps.upload.outcome == 'failure'"
     assert upload["continue-on-error"] is retry["continue-on-error"] is True
+    assert 0 < upload["timeout-minutes"] == retry["timeout-minutes"] <= 2
+    assert verifier["timeout-minutes"] >= 20 + sum(step["timeout-minutes"] for step in (upload, retry, retain))
     assert retain["name"] == "Retain published release receipt"
     assert retain["env"]["UPLOAD"] == "${{ steps.upload.outcome }}"
     assert retain["env"]["RETRY"] == "${{ steps.retry.outcome }}"

@@ -153,8 +153,9 @@ just release-dependency-builds
 just performance-release
 ```
 
-`just performance-release` fetches tags and prepares the measurement plan. To inspect the plan separately with tags already available locally, run
-`just performance-prepare --release-intent` after preparing the dependency receipts.
+`just performance-release` uses the saved preparation. On a fresh run it fetches tags and prepares the measurement plan.
+To inspect the plan before measurement with tags already available locally, run `just performance-prepare --release-intent` after preparing
+the dependency receipts.
 `tooling/performance-release.toml` infers the prospective package version and its latest published stable predecessor. Preparation records independent
 source, harness and release assertions in ignored scratch storage without measuring. The schema-6 `tooling/measurement-release-signal.toml` declares
 two paired trials using the current public stepping harness, with a minimum release of v0.5.2. Each phase discovers all 22 cases, runs an untimed
@@ -212,7 +213,9 @@ reviewed new series. [RRT #274](https://github.com/acgetchell/research-repo-tool
    the release acquisition. Use fresh checkpoint, scratch, and owner paths for
    each release. Run the normal report, README, source preflight, and signed
    candidate checks. They use the original samples through attachment.
-4. For the compatible successor, keep the series ID, declaration path, first
+4. After the inaugural tag is published as an immutable GitHub Release, the crates.io workflow runs `release workflow check-dispatch` before and
+   after environment approval. Both checks use the original acceptance, signed crate and archived samples. A changed tag commit blocks approval.
+5. For the compatible successor, keep the series ID, declaration path, first
    release, suite contracts and case inventory. Restore schema 6, the two-trial
    alternating schedule, and the paired publication with trial 1 selected.
    Verify that preparation selects the inaugural tag and its exact commit.

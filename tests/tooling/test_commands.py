@@ -300,7 +300,7 @@ def test_python_annotation_policy_and_review_exclusions_remain_precise() -> None
     fixture = "tests/semgrep/tests/tooling/subprocess_mocks.py"
     assert not {rule for rule in lint["per-file-ignores"][fixture] if rule.startswith(("ANN", "TC", "UP"))}
     review = yaml.safe_load((REPO_ROOT / ".coderabbit.yml").read_bytes())["reviews"]
-    assert "!tests/semgrep/**" in review["path_filters"]
+    assert review["path_filters"] == ["!tests/semgrep/**"]
     assert review["pre_merge_checks"]["docstrings"]["mode"] == "off"
 
 

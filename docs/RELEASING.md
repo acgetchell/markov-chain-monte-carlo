@@ -251,6 +251,7 @@ just ci
 just review origin/main
 ```
 
+For a predeclared oversized Criterion payload, follow the [verified payload review procedure](dev/DEVELOPING.md#reviewing-a-release-benchmark-payload).
 Resolve confirmed findings. An incomplete review blocks the push. [Local review policy](dev/DEVELOPING.md#local-coderabbit-review).
 
 [Resume the push gates](RECOVERING_RELEASES.md#recover-the-push-gates).

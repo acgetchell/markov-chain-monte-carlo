@@ -309,9 +309,10 @@ for row in ess_rows:
 
 def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     trace_path = tmp_path / "trace.csv"
+    constant_magnetization = change in {"missing_constant_observable", "legacy_tau_for_constant"}
     trace_path.write_text(
         "chain_id,step,accepted,proposed,log_prob,energy,magnetization\n"
-        + "".join(f"{chain},{step},true,true,0,{step},{step}\n" for chain in range(2) for step in range(1, 5)),
+        + "".join(f"{chain},{step},true,true,0,{step},{0 if constant_magnetization else step}\n" for chain in range(2) for step in range(1, 5)),
         encoding="utf-8",
         newline="\n",
     )
@@ -324,7 +325,7 @@ def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ch
                 "samples": 4,
                 "recording_interval_steps": 1,
                 "elapsed_seconds": 0.5,
-                "observables": [{"observable": name, "tau": 1.5} for name in ("energy", "magnetization")],
+                "observables": [{"observable": "energy", "tau": 1.5}, {"observable": "magnetization", "tau": None if constant_magnetization else 1.5}],
             }
             for chain in range(2)
         ],
@@ -346,6 +347,10 @@ def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ch
         item["observables"][0]["status"] = "pending"
     elif change == "missing_observables":
         del item["observables"]
+    elif change == "missing_constant_observable":
+        item["observables"].pop()
+    elif change == "legacy_tau_for_constant":
+        item["observables"][1]["tau"] = 1.5
     else:
         pytest.fail(f"Unknown timing case: {change}")
     report_path = tmp_path / "diagnostics.json"
@@ -366,6 +371,8 @@ def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ch
         ("unavailable_with_tau", "Timing diagnostics do not match this observable analysis"),
         ("unknown_status", "Timing diagnostics do not match this observable analysis"),
         ("missing_observables", "Timing diagnostics require named observables"),
+        ("missing_constant_observable", "Timing diagnostics are missing an analyzed observable"),
+        ("legacy_tau_for_constant", "Inconsistent observable status or tau"),
     ],
 )
 def test_timing_cell_rejects_invalid_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, diagnostic: str) -> None:
@@ -707,7 +714,7 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
                         "recording_interval_steps": recording_interval,
                         "elapsed_seconds": 0.5,
                         "observables": [
-                            {"observable": "energy", "tau": 1.5},
+                            {"observable": "energy", "tau": 1.5 if len(steps) > 1 else None},
                             {
                                 "observable": "magnetization",
                                 "status": "estimated" if len(steps) > 1 else "unavailable",

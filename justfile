@@ -428,7 +428,9 @@ performance-prepare *args: sync
 [positional-arguments]
 performance-release *args:
     case "${1-}" in \
-        '') {{ _run }} research-repo-tools performance prepare tooling/performance-release.toml --fetch-tags --allow-git-mutations --release-intent --checkpoint target/bench-reports/release-checkpoint && set -- tooling/performance-release.toml --release-intent --checkpoint target/bench-reports/release-checkpoint || exit $? ;; \
+        '') if [[ ! -e target/bench-reports/preparation.json && ! -L target/bench-reports/preparation.json ]]; then \
+                {{ _run }} research-repo-tools performance prepare tooling/performance-release.toml --fetch-tags --allow-git-mutations --release-intent --checkpoint target/bench-reports/release-checkpoint || exit $?; \
+            fi; set -- tooling/performance-release.toml --release-intent --checkpoint target/bench-reports/release-checkpoint ;; \
         --resume) shift; set -- tooling/performance-release.toml --release-intent --checkpoint target/bench-reports/release-checkpoint --resume "$@" ;; \
     esac; {{ _run }} research-repo-tools performance release "$@"
 

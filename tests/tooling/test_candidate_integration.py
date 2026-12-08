@@ -37,6 +37,7 @@ from research_repo_tools.host_metadata import HostMetadata
 from research_repo_tools.measurement import load_measurement, resolve_revision
 from research_repo_tools.process import run_command, run_git_bytes
 from research_repo_tools.publication import publish_publication
+from research_repo_tools.registry import RegistryVersion
 from research_repo_tools.release_assets import ReleaseTarget
 from research_repo_tools.release_backup import acquisition_directory, evidence_directory
 from research_repo_tools.releases import PublishedRelease
@@ -44,7 +45,7 @@ from research_repo_tools.scheduled_runs import parse_scheduled_run
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 from research_repo_tools.suite_runs import parse_suite_run
 
-from tests.tooling.support_evidence import EvidenceProvider, install_transfer
+from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, install_transfer
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -70,6 +71,7 @@ def configure_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate the fixture's home and exclude the user's global and system Git settings."""
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "absent-gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("RRT_RELEASE_ACQUISITION", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "fixture-home"))
 
 
@@ -269,6 +271,8 @@ def accept_original(root: Path, owner: Path, final: str) -> Path:
 
 
 def test_approved_series_initialization_then_counterbalanced_successor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    operator_owner = tmp_path / "operator handoff"
+    monkeypatch.setenv("RRT_RELEASE_ACQUISITION", str(operator_owner))
     configure_git(tmp_path, monkeypatch)
     root = fixture_checkout(tmp_path)
     calls = install_synthetic_criterion(root, monkeypatch)
@@ -278,8 +282,17 @@ def test_approved_series_initialization_then_counterbalanced_successor(tmp_path:
         assert repository == REPOSITORY
         if endpoint == "releases?per_page=100&page=1":
             return [
-                {"id": i, "tag_name": tag, "draft": False, "prerelease": False, "published_at": "2026-10-01T00:00:00Z"} for i, tag in enumerate(published, 1)
+                {"id": i, "tag_name": tag, "draft": False, "prerelease": False, "published_at": "2026-10-01T00:00:00Z"} for i, tag in enumerate(published, 41)
             ]
+        if endpoint == "releases/tags/v0.5.42":
+            return {
+                "id": 42,
+                "tag_name": "v0.5.42",
+                "url": f"https://api.github.com/repos/{repository}/releases/42",
+                "draft": False,
+                "prerelease": False,
+                "immutable": True,
+            }
         tag = endpoint.removeprefix("git/ref/tags/")
         return {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": published[tag]}}
 
@@ -309,8 +322,20 @@ def test_approved_series_initialization_then_counterbalanced_successor(tmp_path:
         state = accept_original(root, owner, final)
         check_benchmark(root, state, final, provider, review)
 
-    git(root, "-c", "tag.gpgsign=false", "tag", "v0.5.42")
-    published["v0.5.42"] = final
+        git(root, "-c", "tag.gpgsign=false", "tag", "v0.5.42")
+        published["v0.5.42"] = final
+        for endpoint in ("releases?per_page=100&page=1", "git/ref/tags/v0.5.42", "releases/tags/v0.5.42"):
+            provider.responses[endpoint] = history(endpoint, repository=REPOSITORY)
+        check_published_approval(root, owner, state, provider, review)
+
+    check_paired_successor(root, final)
+    assert sum("--save-baseline=retained" in command for command in calls) == 5
+    assert ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()) == original
+    assert not operator_owner.exists()
+
+
+def check_paired_successor(root: Path, final: str) -> None:
+    """Select the inaugurated series as baseline and retain both alternating trials."""
     package = root / "Cargo.toml"
     package.write_bytes(package.read_bytes().replace(b"0.5.42", b"0.5.43"))
     configure_series(root, initial=False)
@@ -325,8 +350,6 @@ def test_approved_series_initialization_then_counterbalanced_successor(tmp_path:
     publish_publication(performance_release.load_readme_plan(root, successor))
     assert b"Baseline / current" in (root / "README.md").read_bytes()
     assert (root / "docs/assets/release-performance.svg").is_file()
-    assert sum("--save-baseline=retained" in command for command in calls) == 5
-    assert ((owner / "run.json").read_bytes(), (owner / "evidence.json").read_bytes()) == original
 
 
 @pytest.fixture(scope="module")
@@ -385,6 +408,61 @@ def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvi
             assert "staged Cargo archive differs from the independently signed native artifact" in errors.getvalue()
         else:
             assert status == 0, errors.getvalue()
+
+
+def check_published_approval(root: Path, owner: Path, state: Path, provider: EvidenceProvider, patch: pytest.MonkeyPatch) -> None:
+    """Replay the crates.io approval job with the exact assets previously verified on the draft."""
+    tag = "v0.5.42"
+    final = resolve_revision(root, tag)
+    target = ReleaseTarget(REPOSITORY, tag, 42, final, tag)
+    work = state / "approval"
+    package = work / "package"
+    package.mkdir(parents=True)
+    original = state / "original"
+    staged = json.loads((original / "event.json").read_bytes())["inputs"]
+    inventory = json.loads(staged["transfer"])["assets"]
+    assets = {name: (original / "incoming" / name).read_bytes() for name in sorted(inventory, key=lambda name: inventory[name]["id"])}
+    crate = f"markov-chain-monte-carlo-{tag[1:]}.crate"
+    (package / crate).write_bytes(provider.crate)
+    install_transfer(work, patch, target, assets, published=True)
+    receipt = {"acceptance_sha256": hashlib.sha256(assets["acceptance.json"]).hexdigest(), "crate_sha256": hashlib.sha256(assets[crate]).hexdigest()}
+    proof = {
+        "run": 102,
+        "attempt": 1,
+        "artifact": 302,
+        "digest": "sha256:" + "b" * 64,
+        "transfer": staged["digest"],
+        "acceptance": receipt["acceptance_sha256"],
+        **{name: (owner / f"{name}.sha256").read_text(encoding="ascii").strip() for name in ("acquisition", "publication")},
+    }
+    (work / "event.json").write_bytes(deterministic_json({"inputs": {"tag": tag, "transfer": staged["transfer"], "proof": json.dumps(proof)}}))
+
+    def download(_root: Path, repository: str, release: str, name: str, destination: Path, *, expected_sha256: str) -> None:
+        assert (repository, release) == (REPOSITORY, tag)
+        assert hashlib.sha256(assets[name]).hexdigest() == expected_sha256
+        destination.write_bytes(assets[name])
+
+    patch.setattr("research_repo_tools.published_event.api", provider.api)
+    patch.setattr("research_repo_tools.published_event.download_release_asset", download)
+    patch.setattr("research_repo_tools.published_event._receive_event", lambda *_args: (receipt, lambda: None))
+    patch.setattr("research_repo_tools.registry_dispatch._tools", lambda _root: CARGO_TOOLS)
+    patch.setattr(
+        "research_repo_tools.registry_dispatch.lookup_version", lambda registry, name, version: RegistryVersion(registry, name, version, present=False)
+    )
+    patch.setattr("research_repo_tools.release_publishing._remote_commit", lambda *_args: final)
+    patch.setattr("research_repo_tools.changelog.notes", lambda *_args: ("Fixture release notes", tag))
+    patch.setattr("research_repo_tools.release_publishing.check_release_source", lambda *_args, **_kwargs: final)
+    approve = ["--root", str(root), "release", "workflow", "check-dispatch", "--target-dir", str(work)]
+    with redirect_stderr(io.StringIO()) as errors:
+        assert shared_main(approve) == 0, errors.getvalue()
+        with patch.context() as moved:
+            moved.setitem(
+                provider.responses, f"git/ref/tags/{tag}", {"ref": f"refs/tags/{tag}", "object": {"type": "commit", "sha": resolve_revision(root, "v0.5.2")}}
+            )
+            assert shared_main(approve) == 1
+            assert "tag, commit or workload contract differs" in errors.getvalue()
+        assert shared_main(approve) == 0, errors.getvalue()
+    assert (state / "acceptance.json").read_bytes() == assets["acceptance.json"]
 
 
 def test_real_candidate_reuses_one_acquisition_for_report_readme_and_archive(

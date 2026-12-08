@@ -27,7 +27,7 @@ def test_release_prepares_before_measurement_and_readme_remains_separate() -> No
 
 @pytest.mark.parametrize(
     ("mode", "failed_phase"),
-    [("fresh", "none"), ("fresh", "prepare"), ("fresh", "release"), ("resume", "none"), ("resume", "release")],
+    [("fresh", "none"), ("fresh", "prepare"), ("fresh", "release"), ("prepared", "none"), ("prepared", "release"), ("resume", "none"), ("resume", "release")],
 )
 def test_release_recipe_stops_on_failure_without_publishing_readme(tmp_path: Path, failed_phase: str, mode: str) -> None:
     """Execute the real Bash recipe with a bounded CLI substitute, never fetching or timing."""
@@ -36,6 +36,10 @@ def test_release_recipe_stops_on_failure_without_publishing_readme(tmp_path: Pat
     readme = root / "README.md"
     original = b"# Release fixture\r\n"
     readme.write_bytes(original)
+    if mode == "prepared":
+        plan = root / "target/bench-reports/preparation.json"
+        plan.parent.mkdir(parents=True)
+        plan.write_bytes(b"reviewed plan\n")
     directory = tmp_path / "fixture bin"
     directory.mkdir()
     launcher = directory / "uv"

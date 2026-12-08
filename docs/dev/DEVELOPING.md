@@ -183,13 +183,33 @@ Git state.
 Both recipes invoke the published `research-repo-tools==0.3.6` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
-The shared package owns process-stub tests for review behavior; no live review is part of migration validation.
+The shared package owns the provider protocol and its process-stub tests.
 
 CodeRabbit's general review excludes deliberate Semgrep fixtures and disables the docstring-percentage pre-merge check. Repository-owned Ruff, Ty and
 Semgrep fixture validation remain blocking in the canonical local and CI gates.
 
-The review path filters also exclude the generated raw payload at `docs/performance/runs/runs/<run-id>/run.json`. Release preflight verifies those
-bytes against the independent acquisition record. Keep workload definitions, benchmark reports, evidence manifests and README changes in review.
+### Reviewing a release benchmark payload
+
+Before acquiring release timings, record that offline release preflight will verify the raw Criterion payload for this acquisition and that local
+branch review will cover every other changed file. Keep the complete preparation commit and acquisition handoff for all release checks.
+
+1. Run `just release-preflight` on the clean preparation commit. Check the acquisition and publication digests against the independent handoff.
+   Read the archive and identity from its verified `publication.json`. Together they identify one eligible path,
+   `docs/performance/runs/runs/<identity>/run.json`.
+2. Record the preparation SHA, PR base ref and tip, and unique merge base. In a disposable review worktree at the merge base, stage the preparation
+   tree, then restore that one raw path to its base state. Review the staged diff. Every other path must match the preparation commit in content
+   and mode, including sibling `evidence.json`, indexes, figures, reports, README, benchmark sources, and interpretation.
+   Use the [RRT 0.3.6 staged comparison commands][rrt-payload-review].
+3. Follow the [push gate's helper invocation][payload-helper] to run `just review "$base_ref"` in the staged review worktree. The installed
+   `pr-push-gate/scripts/benchmark_review.py` writes a success receipt to stdout and the review log to stderr. Save them as `receipt.json` and
+   `review.log` in a fresh evidence directory outside both worktrees. Retain the preparation SHA, base ref, tip and merge base, excluded path,
+   preflight result, trusted digests and terminal review record. Require a fresh completion listing every staged sibling and zero skipped files.
+   A skipped sibling blocks the push. Use full branch review when the comparison is unavailable. Run security, CI and scientific checks on the full preparation.
+
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[payload-helper]: https://github.com/acgetchell/dotfiles/blob/c5696b91e710f133b24f0dc9c57908a47867f1fe/agents/.agents/skills/pr-push-gate/references/benchmark-review.md
+
+### CodeRabbit CLI
 
 Install the [CodeRabbit CLI](https://docs.coderabbit.ai/cli) separately and authenticate with `coderabbit auth login` before the first review. It is an
 external prerequisite, outside `just setup` and `just update`. The recipes use `--agent` for structured findings; their flags were verified against

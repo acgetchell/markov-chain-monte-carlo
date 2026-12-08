@@ -92,7 +92,9 @@ def staging_receipt(target: ReleaseTarget, payloads: dict[str, bytes]) -> dict[s
     }
 
 
-def install_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: ReleaseTarget, payloads: dict[str, bytes]) -> dict[str, Any]:
+def install_transfer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: ReleaseTarget, payloads: dict[str, bytes], *, published: bool = False
+) -> dict[str, Any]:
     """Install provider responses under the real RRT receipt reader."""
     data = staging_receipt(target, payloads)
     observed = deepcopy(data["assets"])
@@ -115,12 +117,13 @@ def install_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: Re
             repository=REPOSITORY,
             tag=target.tag,
             identifier=target.release_id,
-            draft=True,
-            immutable=False,
+            draft=not published,
+            immutable=published,
             prerelease=False,
             assets=tuple((name, item["id"], item["size"], item["sha256"]) for name, item in observed.items()),
             asset_states=tuple((item["id"], "uploaded") for item in observed.values()),
             title=target.tag,
+            body="Fixture release notes",
         )
 
     def download(_root: Path, repository: str, identifier: int, limit: int) -> bytes:
@@ -130,6 +133,8 @@ def install_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: Re
         return payloads[name]
 
     monkeypatch.setattr("research_repo_tools.release_staging._observe_release_target", release)
+    if published:
+        monkeypatch.setattr(release_publishing, "lookup_release", release)
     monkeypatch.setattr("research_repo_tools.release_staging._download", download)
     return data
 
