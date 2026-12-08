@@ -121,7 +121,7 @@ def parse_fixture(fixture: object) -> tuple[_EssCase, ...]:
 
 def references(chains: Draws) -> dict[str, float | None]:
     """Evaluate public ArviZ estimators on the original, separately identified chains."""
-    import arviz as az  # ty: ignore[unresolved-import]  # noqa: PLC0415 - isolated historical oracle, not needed for contract tests.
+    import arviz as az  # ty: ignore[import-not-found]  # noqa: PLC0415 - isolated historical oracle, not needed for contract tests.
 
     draws = np.asarray(chains, dtype=np.float64)
     result = {

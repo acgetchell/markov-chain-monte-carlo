@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from packaging.requirements import Requirement
 from research_repo_tools.cargo_examples import discover_examples
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 from research_repo_tools.process import run_command
@@ -143,22 +142,13 @@ def test_clippy_sarif_analysis_propagates_pipeline_failures(failure: str | None,
 
 
 def test_release_credentials_and_shared_commands_are_separated() -> None:
-    manifest = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    shared_requirement = Requirement(manifest["dependency-groups"]["tooling"][0])
-    shared_pin = f"{shared_requirement.name}{shared_requirement.specifier}"
-    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/release-benchmarks.yml").read_bytes())
-    jobs = workflow["jobs"]
-    assert set(jobs) == {"fetch", "verify"}
-    writer = jobs["fetch"]
-    assert writer["permissions"]["contents"] == "write"
-    assert all("actions/checkout@" not in step.get("uses", "") for step in writer["steps"])
-    assert shared_pin in yaml.safe_dump(writer)
-    verifier = jobs["verify"]
-    assert all("actions/upload-artifact@" not in step.get("uses", "") for step in verifier["steps"])
-    assert verifier["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
-    assert "persist-credentials: false" in yaml.safe_dump(verifier)
-    assert 'just release-receive "$RUNNER_TEMP/accepted-candidate"' in yaml.safe_dump(verifier)
-    assert "performance-baseline" not in yaml.safe_dump(jobs)
+    jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/release-benchmarks.yml").read_bytes())["jobs"]
+    assert set(jobs) == {"runtime", "fetch", "verify"}
+    assert jobs["fetch"]["permissions"]["contents"] == "write"
+    assert all("actions/checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])
+    assert jobs["verify"]["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
+    assert "release workflow receive-benchmark" in yaml.safe_dump(jobs["fetch"])
+    assert "release workflow check-benchmark" in yaml.safe_dump(jobs["verify"])
     assert "performance measure" not in yaml.safe_dump(jobs)
     setup = yaml.safe_load((REPO_ROOT / ".github/actions/setup-toolchain/action.yml").read_bytes())
     setup_steps = setup["runs"]["steps"]

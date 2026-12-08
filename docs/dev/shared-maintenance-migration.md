@@ -1,10 +1,21 @@
 # Shared maintenance adoption
 
-MCMC pins the published `research-repo-tools==0.3.3` registry distribution.
+MCMC pins the published `research-repo-tools==0.3.6` registry distribution.
 The tooling group and shared notebook extra use the same exact version; `uv.lock`
 records PyPI wheel/sdist hashes. No sibling checkout, editable package, local wheel,
 or private import is needed. This completes the initial local extraction planned in #166
 after #164; hosted CI and the first live release-asset pair remain separate evidence.
+
+## v0.3.6 adoption
+
+The development environment and isolated release runners use RRT 0.3.6 on Python 3.15.
+The release cutoff includes the final PyPI upload for 0.3.6, and the reusable Dependabot
+workflow uses the commit from the same tag. The shared Python tools advance to pytest 9.2.0,
+Ruff 0.17.6, and ty 1.2.0. The root environment pins Semgrep 1.188.0 to meet RRT's scanner minimum.
+
+RRT’s locked release controller now owns acquisition handoff, signed evidence acceptance, draft staging, review, publication and registry recovery. MCMC retains
+the paired workload declaration, README reproduction check, signed Cargo policy and protected upload image. See the [release procedure](../RELEASING.md) and
+[recovery commands](../RECOVERING_RELEASES.md).
 
 ## v0.3.3 adoption
 
@@ -139,8 +150,8 @@ are needed.
 | Scanner-only setup | v0.3.1 replaces the Python heredoc with shared selection, installation and environment export. Scanner choice and workflow permissions remain local. |
 | Draft preparation | Adopted the installed `release assets plan` and authenticated shared writer from la-stack v0.5.4; retired `tooling/prepare_release.py`. Package/source and receipt policy remain declarative. |
 | Release title, notes and immutability | Adopted shared publishing declarations; removed the superseded local notes shell checker. |
-| Retained benchmark handoff | Adopted the published candidate APIs and la-stack v0.5.4 operator orchestration for MCMC #223. One local acquisition supplies reports, README and archive; final acceptance and approval freeze its original identities. |
-| Isolated runtime dependency graph | Already tracked by [RRT #223](https://github.com/acgetchell/research-repo-tools/issues/223); the current external runtime API remains in use. |
+| Retained benchmark handoff | RRT 0.3.6 retains the acquisition, stages it with the signed crate and freezes the reviewed inventory. MCMC declares the paired workload and README selection. |
+| Isolated release runtime | RRT records and authenticates the locked runtime for the hosted release jobs. Staging resumes in the stable controller selected by the shared Just recipe. |
 | Evidence recipe arguments and example provenance | Thin consumer wiring supplies package/source assertions and MCMC build-time provenance to shared commands. |
 | Frozen v1 report guard | The original integration retained the local guard. The v0.3.2 adoption retired it and uses the shared validator for active inventories. |
 | Scientific fixtures, notebook calculations and performance declarations | MCMC owns the mathematics, workloads, thresholds and scientific evidence. RRT owns execution, maintenance, rendering and generic transport. |

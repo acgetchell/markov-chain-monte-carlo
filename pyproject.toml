@@ -19,17 +19,17 @@ dev = [
     "actionlint-py==1.7.12.25",
     "pytest",
     "ruff",
-    "semgrep==1.187.0",
+    "semgrep==1.188.0",
     "tomli-w",
     "ty",
 ]
 notebook = [
-    "research-repo-tools[notebooks,python-tools]==0.3.3",
+    "research-repo-tools[notebooks,python-tools]==0.3.6",
     "matplotlib>=3.11.2",
     "polars>=2.0.0",
 ]
 
-tooling = [ "research-repo-tools[python-tools]==0.3.3" ]
+tooling = [ "research-repo-tools[python-tools]==0.3.6" ]
 
 [tool.research-repo-tools.changelog]
 owner = "acgetchell"
@@ -215,7 +215,6 @@ ignore = [
     "PLC0415", # test helpers may import inside functions
 ]
 "*.ipynb" = [ "T201" ] # Scientific notebook summaries
-"tooling/release_candidate.py" = [ "INP001", "T201" ] # Standalone MCMC release orchestration; generic verification stays in RRT
 "tests/semgrep/tests/tooling/subprocess_mocks.py" = [
     "ERA001", # Semgrep ruleid/ok annotations are harness metadata
     "INP001", # Scanner input, not an importable package
@@ -252,7 +251,7 @@ python_classes = [ "Test*" ]
 python_functions = [ "test_*" ]
 
 [tool.uv]
-required-version = "==0.13.10"
+required-version = "==0.13.13"
 package = false
 default-groups = [ "dev", "notebook" ]
 # Semgrep requires its wheel-bundled native engine.

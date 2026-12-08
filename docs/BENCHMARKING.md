@@ -161,10 +161,10 @@ two paired trials using the current public stepping harness, with a minimum rele
 native gate, and retains 100 samples per case, mean/median intervals and raw Criterion files. Fixture setup stays outside timing according to the
 harness's steady-state and fresh-batch contracts. Changed source or harness identities require fresh preparation and acquisition.
 
-The release-intent commands verify published dependency provenance. After an interruption, use `just release-status` to distinguish an incomplete
-measurement from a capture or promotion failure. Resume incomplete measurements with `just performance-resume` and the original checkpoint.
-The shared runner validates source, harness, host, inventory and schedule before timing. It preserves completed pairs and reacquires
-the interrupted pair in its declared order. Use the retained report and README commands for rendering retries after successful acquisition.
+The release-intent commands verify published dependency provenance. Resume incomplete measurements with `just performance-release --resume` and the original
+checkpoint. After measurement, recover capture or promotion with `just performance capture tooling/performance-release.toml --release-intent --promote`. The
+shared runner validates source, harness, host, inventory and schedule before timing. It preserves completed pairs and reacquires the interrupted pair in its
+declared order. Use the retained report and README commands for rendering retries after successful acquisition.
 
 `tooling/benchmark.toml` defines local comparisons and single-tag baselines. Release attachment derives the accepted Step 1 archive.
 For new publication, `tooling/performance-publication.toml` selects trial 1 and all 13 unthinned stepping, sampler and observation workflows regardless
@@ -190,7 +190,7 @@ compatible published predecessor.
 
 #### Starting an approved series
 
-RRT 0.3.3 can verify the accepted candidate after its immutable GitHub Release
+RRT 0.3.6 can verify the accepted candidate after its immutable GitHub Release
 joins the series, provided its tag, commit, workload contract, and preceding
 history match the original acquisition. Use this procedure for a separately
 reviewed new series. [RRT #274](https://github.com/acgetchell/research-repo-tools/issues/274)
@@ -230,9 +230,9 @@ and raw evidence, and withhold comparisons when observed conditions are incompat
 Step 1's `performance-release` freezes the original acquisition, policy and
 publisher receipt under an external owner before promoting its report. README
 publication consumes that retained run separately. The owner and independently
-reviewed full acceptance are described in [releasing](RELEASING.md#reusable-ci-evidence).
+reviewed full acceptance are described in [accepting the signed evidence](RELEASING.md#23-accept-the-signed-evidence).
 
-Before merge, run `just release-preflight "$(git rev-parse HEAD)"` on the clean
+Before merge, run `just release-preflight` on the clean
 preparation commit. It compares the source and committed outputs with the
 external acquisition and reports undeclared paths. See [release preparation](RELEASING.md)
 for the README reproduction and package checks.
@@ -277,7 +277,7 @@ uv run --locked --group dev research-repo-tools release evidence archive inspect
 
 Use the retained complete run and report for performance comparisons. Keep both
 trials and their provenance together.
-[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.3/docs/candidate-reuse-api.md#public-interfaces)
+[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/candidate-reuse-api.md#public-interfaces)
 
 Timing ratios and marginal bounds do not establish significance, convergence, mixing,
 or effective sample size. Research comparisons need invariant-distribution or equilibrium

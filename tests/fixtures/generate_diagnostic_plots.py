@@ -82,7 +82,7 @@ def parse_estimate(raw: object, context: str) -> _Estimated | _Unavailable:
 
 def reference(chains: list[list[float]]) -> dict[str, Any]:
     """Compute SciPy ranks, ArviZ estimates and the order statistics bounding each available quantile MCSE."""
-    from scipy.stats import beta, rankdata  # ty: ignore[unresolved-import]  # noqa: PLC0415 - isolated pinned oracle.
+    from scipy.stats import beta, rankdata  # ty: ignore[import-not-found]  # noqa: PLC0415 - isolated pinned oracle.
 
     draws = np.asarray(chains, dtype=np.float64)
     estimates = ESS["references"](chains)

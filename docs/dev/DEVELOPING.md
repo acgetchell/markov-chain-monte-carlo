@@ -1,6 +1,6 @@
 # Developing in Rust
 
-This repository is a single Rust library crate using Rust 1.100.0 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
+This repository is a single Rust library crate using Rust 1.100.1 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
 
 ## Core Commands
 
@@ -180,7 +180,7 @@ default `origin/main` is checked against the live remote before review. If the l
 `git fetch origin`; a failed remote lookup also stops review. Explicit local bases such as `main` skip this remote check. The recipes do not fetch or change
 Git state.
 
-Both recipes invoke the published `research-repo-tools==0.3.3` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
+Both recipes invoke the published `research-repo-tools==0.3.6` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
 The shared package owns process-stub tests for review behavior; no live review is part of migration validation.
@@ -201,10 +201,10 @@ completion status, valid fixes, and skipped findings with brief reasons.
 If the provider skips files, RRT reports the count and any paths and reasons the provider supplied.
 An incomplete review blocks the push even with zero findings.
 
-## Rust 1.100.0 Baseline
+## Rust 1.100.1 Baseline
 
-The MSRV, contributor/CI toolchain, Clippy baseline, and independent diagnostic-backend workspace use Rust 1.100.0. This upgrade follows the official
-[release announcement](https://blog.rust-lang.org/2026/11/12/Rust-1.100.0/). No new language or library APIs are adopted in this tooling update; the
+The MSRV, contributor/CI toolchain, Clippy baseline, and independent diagnostic-backend workspace use Rust 1.100.1. This upgrade follows the official
+[release announcement](https://github.com/rust-lang/rust/releases/tag/1.100.1). No new language or library APIs are adopted in this tooling update; the
 scientific arithmetic policy and earlier feature decisions remain in effect. The full validation gate covers the compiler, Clippy, rustfmt, rustdoc,
 tests, examples, and benchmark compilation on the local validation platform.
 
@@ -286,9 +286,9 @@ valid reports are uploaded. RRT owns batching, report validation, stale-report r
 - For routine maintenance, `just update` and `just update-python-dependencies` can adopt a newer RRT release compatible with the current Python
   requirements. The updater advances the exact pins and source selection together. Use the standalone recipes when the Python baseline changes.
 
-After either path, align the exact package pin and resolution cutoff in the isolated Just recipes and in `ci.yml`, `prepare-release.yml`, and
-`release-benchmarks.yml`. Choose a cutoff after the uploads needed for the isolated resolution. uv selects a compatible Python from the package's
-runtime requirement. Update `dependabot-auto-merge.yml` to use the reviewed release commit for the reusable workflow.
+After either path, align the isolated native CI signer pin and resolution cutoff in `ci.yml`. Choose a cutoff after the required uploads.
+The release controller and hosted workflow runtime use the project lock. Update `dependabot-auto-merge.yml` to use the reviewed release commit
+for the reusable workflow.
 
 ### Clean managed tools
 
@@ -316,7 +316,7 @@ build directories and requires matching default and all-feature archive bytes.
 The producer retains the matching crate and its archive manifest. The signer
 waits for all jobs, authenticates the exact handoff artifact, and signs the
 manifest without checking out consumer code.
-See [release evidence](../RELEASING.md#2-verify-the-final-release-commit) for exact-source,
+See [release evidence](../RELEASING.md#23-accept-the-signed-evidence) for exact-source,
 approval and rerun behavior.
 
 ## Coupled GitHub Actions pins

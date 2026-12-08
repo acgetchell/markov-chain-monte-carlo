@@ -93,7 +93,7 @@ Windows needs Git for Windows' `bin` directory, containing `bash.exe` and `sh.ex
 
 ### Declarations and installation
 
-The published `research-repo-tools==0.3.3` package owns setup and checked execution. It installs the declared Python, Rust 1.100.0 components/targets, and Cargo
+The published `research-repo-tools==0.3.6` package owns setup and checked execution. It installs the declared Python, Rust 1.100.1 components/targets, and Cargo
 tools in isolated managed locations. It supplies Just through its pinned `rust-just` dependency, installs a persistent user command with uv, and configures
 shell PATH. Open a new terminal if setup reports a PATH change.
 
@@ -243,7 +243,7 @@ scope and follow-up guidance. The default base must match the live remote; a sta
 ### Rust Code Style
 
 - **Edition**: Rust 2024
-- **MSRV**: 1.100.0 (pinned in `rust-toolchain.toml`)
+- **MSRV**: 1.100.1 (pinned in `rust-toolchain.toml`)
 - **Formatting**: `cargo fmt --all` (configured in `rustfmt.toml`)
 - **Linting**: strict clippy with warnings as errors
 
@@ -559,7 +559,7 @@ The full release procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md). Hi
 2. Set `TAG` and run `just update-version "$TAG"`, then `just changelog-release "$TAG"` using the prepared citation date and committed history.
 3. Run `just release-dependency-builds` and `just performance-release`. Review both trials against the predeclared selection, then preview and publish
    the [README performance table and assets](docs/BENCHMARKING.md#release-preparation-and-readme-publication) with `just performance-readme`.
-4. Run `just release-version-check`, `just security`, and `just ci`. Commit the reviewed files, then run `just release-preflight "$(git rev-parse HEAD)"`,
+4. Run `just release-version-check`, `just security`, and `just ci`. Commit the reviewed files, then run `just release-preflight`,
    `just publish-check`, and `just review origin/main` on the clean preparation commit.
 5. Push the reviewed branch and open the release PR. After merge, sync `main` and verify the trusted CI run for the exact release commit.
    Run `just release-evidence` before `just tag "$TAG"`. Inspect the annotated tag and push it.

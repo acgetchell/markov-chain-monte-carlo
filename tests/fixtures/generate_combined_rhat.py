@@ -124,7 +124,7 @@ def main() -> None:
             raise ValueError(message)
 
     # Inline dependencies are checked in the isolated script environment as well.
-    import arviz as az  # ty: ignore[unresolved-import]  # noqa: PLC0415 - isolated historical oracle, not needed for boundary tests.
+    import arviz as az  # ty: ignore[import-not-found]  # noqa: PLC0415 - isolated historical oracle, not needed for boundary tests.
 
     for case in cases:
         draws = np.asarray(case.chains, dtype=np.float64)
