@@ -63,7 +63,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version-file: pyproject.toml
           enable-cache: false
@@ -142,7 +142,7 @@ jobs:
               elif (.workflow_run | (.id|tostring) != env.GITHUB_RUN_ID or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME or
                 (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id) then error("Producer artifact belongs to a different run")
               else true end' >/dev/null
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.RUNTIME_UV }}
           enable-cache: false
@@ -241,7 +241,7 @@ jobs:
               elif (.workflow_run | (.id|tostring) != env.GITHUB_RUN_ID or .head_sha != env.GITHUB_SHA or .head_branch != env.GITHUB_REF_NAME or
                 (.repository_id|tostring) != env.GITHUB_REPOSITORY_ID or .head_repository_id != .repository_id) then error("Producer artifact belongs to a different run")
               else true end' >/dev/null
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.RUNTIME_UV }}
           enable-cache: false
