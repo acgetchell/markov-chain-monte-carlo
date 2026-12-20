@@ -203,6 +203,9 @@ def test_benchmark_workflow_verifies_and_confirms_the_same_transfer() -> None:
 
 
 def test_setup_separates_full_installation_from_selected_tools() -> None:
+    # RRT starts from tooling alone, then replaces the environment with dev.
+    groups = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
+    assert {"include-group": "tooling"} in groups["dev"]
     setup = yaml.safe_load((REPO_ROOT / ".github/actions/setup-toolchain/action.yml").read_bytes())
     setup_steps = setup["runs"]["steps"]
     installer = next(step for step in setup_steps if step.get("run", "").endswith("research-repo-tools setup"))

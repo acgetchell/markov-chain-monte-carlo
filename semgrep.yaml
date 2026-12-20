@@ -523,12 +523,18 @@ rules:
         - "/examples/**/*.rs"
       exclude:
         - "/tests/semgrep/**"
-    # Ignore commented-out reasons, but allow comments between reason and =.
+    # Rust block comments nest. Treat each complete comment as whitespace
+    # both inside the attribute and between reason and its equals sign.
     pattern-regex: |-
-      (?mx) ^[ \t]*\#\s*!?\s*\[\s*expect\s*\(
+      (?mx)
+      (?(DEFINE)
+        (?<BLOCK> /\* (?: [^*/]++ | /(?!\*) | \*(?!/) | (?&BLOCK) )*+ \*/ )
+        (?<COMMENT> //[^\n]*+ | (?&BLOCK) )
+      )
+      ^[ \t]*\#\s*!?\s*\[\s*expect\s*\(
       (?:
-        //[^\n]*+ | (?>/\*(?s:.*?)\*/)
-        | (?! \breason (?: \s++ | //[^\n]*+ | (?>/\*(?s:.*?)\*/) )* = ) [^/\]\)]
+        (?&COMMENT)
+        | (?! \breason (?: \s++ | (?&COMMENT) )* = ) [^/\]\)]
       )*
       \)\s*\]
 

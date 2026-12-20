@@ -744,7 +744,7 @@ tooling = [
 ]
 
 [package.group-requires-python]
-dev = ">=3.15"
+dev = ">=3.15,>=3.15"
 notebook = ">=3.15"
 tooling = ">=3.15"
 
@@ -762,6 +762,7 @@ build = [
 dev = [
     { name = "actionlint-py", marker = "python_full_version >= '3.15'", specifier = "==1.7.12.25" },
     { name = "pytest", marker = "python_full_version >= '3.15'" },
+    { name = "research-repo-tools", extras = ["python-tools"], marker = "python_full_version >= '3.15'", specifier = "==0.3.7" },
     { name = "research-repo-tools", extras = ["python-tools", "semgrep"], marker = "python_full_version >= '3.15'", specifier = "==0.3.7" },
     { name = "ruff", marker = "python_full_version >= '3.15'" },
     { name = "tomli-w", marker = "python_full_version >= '3.15'" },

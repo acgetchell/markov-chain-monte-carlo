@@ -204,6 +204,18 @@ fn expect_with_line_comment_before_equals(unused: usize) {}
 #[expect(unused_variables /* reason = "commented out" */)]
 fn expect_with_only_commented_reason(unused: usize) {}
 
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(dead_code /* outer /* inner */ outer */)]
+fn expect_with_nested_comment_without_reason() {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(dead_code /* outer /* inner */ outer */, reason = "intentional")]
+fn expect_with_reason_after_nested_comment() {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(dead_code, reason /* outer /* inner */ outer */ = "intentional")]
+fn expect_with_nested_comment_before_equals() {}
+
 // ok: mcmc.rust.expect-requires-reason
 #[expect(
     clippy::cast_precision_loss,
