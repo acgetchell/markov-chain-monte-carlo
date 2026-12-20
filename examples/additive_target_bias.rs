@@ -50,8 +50,7 @@ fn main() -> Result<(), McmcError> {
         },
     );
     let proposal = Flip;
-    let chain = Chain::new(false, &target)?;
-    let mut sampler = Sampler::new(chain, &target, &proposal, &mut rng)?;
+    let mut sampler = Sampler::from_state(false, &target, &proposal, &mut rng)?;
 
     let false_weight = target.log_prob(&false).exp();
     let true_weight = target.log_prob(&true).exp();

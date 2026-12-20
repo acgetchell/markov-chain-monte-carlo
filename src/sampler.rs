@@ -281,8 +281,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(1.0, &T)?;
-    /// let sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let sampler = Sampler::from_state(1.0, &T, &P, &mut rng)?;
     ///
     /// assert_relative_eq!(*sampler.chain_ref().state(), 1.0);
     /// # Ok::<(), McmcError>(())
@@ -309,8 +308,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     ///
     /// let proposal = Walk { width: 1.0 };
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T)?;
-    /// let sampler = Sampler::new(chain, &T, &proposal, &mut rng)?;
+    /// let sampler = Sampler::from_state(0.0, &T, &proposal, &mut rng)?;
     ///
     /// assert_relative_eq!(sampler.proposal_ref().width, 1.0);
     /// # Ok::<(), McmcError>(())
@@ -337,8 +335,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, Walk { width: 1.0 }, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0.0, &T, Walk { width: 1.0 }, &mut rng)?;
     /// sampler.proposal_mut().width = 0.5;
     ///
     /// assert_relative_eq!(sampler.proposal_ref().width, 0.5);
@@ -346,6 +343,37 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// ```
     pub const fn proposal_mut(&mut self) -> &mut P {
         &mut self.proposal
+    }
+
+    /// Recover both the chain and its proposal, including any tuned parameters.
+    ///
+    /// Pass both values to [`Sampler::new`] to resume with the same proposal.
+    /// This releases the target and RNG borrows and requires no cloning.
+    ///
+    /// ```
+    /// use markov_chain_monte_carlo::prelude::by_value::*;
+    /// use rand::{Rng, SeedableRng, rngs::StdRng};
+    ///
+    /// struct Flat;
+    /// impl Target<i32> for Flat {
+    ///     fn log_prob(&self, _: &i32) -> f64 { 0.0 }
+    /// }
+    /// // Applying the same mask twice restores the original state.
+    /// struct Mask(i32);
+    /// impl Proposal<i32> for Mask {
+    ///     fn propose<R: Rng + ?Sized>(&self, current: &i32, _: &mut R) -> i32 {
+    ///         *current ^ self.0
+    ///     }
+    /// }
+    /// let mut rng = StdRng::seed_from_u64(42);
+    /// let mut sampler = Sampler::from_state(0, &Flat, Mask(2), &mut rng)?;
+    /// sampler.run(3)?;
+    /// let (chain, proposal) = sampler.into_parts();
+    /// assert_eq!((*chain.state(), proposal.0), (2, 2));
+    /// # Ok::<(), McmcError>(())
+    /// ```
+    pub fn into_parts(self) -> (Chain<S>, P) {
+        (self.chain, self.proposal)
     }
 
     /// Consume the sampler and return the inner chain.
@@ -362,8 +390,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// #     fn propose<R: rand::Rng + ?Sized>(&self, c: &f64, _r: &mut R) -> f64 { -*c }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(1.0_f64, &T)?;
-    /// let sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let sampler = Sampler::from_state(1.0_f64, &T, &P, &mut rng)?;
     /// let chain = sampler.into_chain();
     /// assert_relative_eq!(chain.log_prob(), -0.5, epsilon = 1e-12);
     /// # Ok::<(), McmcError>(())
@@ -392,8 +419,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &T)?;
-    /// let sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let sampler = Sampler::from_state(0, &T, &P, &mut rng)?;
     ///
     /// let checkpoint = sampler.checkpoint();
     /// assert_eq!(checkpoint.state(), &&0);
@@ -423,8 +449,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(String::from("state"), &T)?;
-    /// let sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let sampler = Sampler::from_state(String::from("state"), &T, &P, &mut rng)?;
     ///
     /// let checkpoint = sampler.into_checkpoint();
     /// assert_eq!(checkpoint.into_parts(), (String::from("state"), 0, 0));
@@ -440,7 +465,6 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// phase only.
     ///
     /// ```
-    /// use approx::assert_relative_eq;
     /// use markov_chain_monte_carlo::prelude::by_value::*;
     /// use rand::{Rng, SeedableRng, rngs::StdRng};
     ///
@@ -453,8 +477,7 @@ impl<S, T: ?Sized, P, R: ?Sized> Sampler<'_, S, T, P, R> {
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)?;
     ///
     /// sampler.run(4)?;
     /// sampler.reset_counters();
@@ -629,7 +652,7 @@ impl<'a, S, T: Target<S> + ?Sized, P, R: ?Sized> Sampler<'a, S, T, P, R> {
     ///
     /// ```
     /// use markov_chain_monte_carlo::prelude::by_value::*;
-    /// use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
+    /// use rand::{Rng, SeedableRng, rngs::StdRng};
     ///
     /// struct Flat;
     /// impl Target<i32> for Flat {
@@ -687,8 +710,7 @@ impl<'a, S, T: Target<S> + ?Sized, P, R: ?Sized> Sampler<'a, S, T, P, R> {
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)?;
     ///
     /// sampler.replace_state(2.0)?;
     ///
@@ -722,8 +744,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, &P, &mut rng)?;
     /// let _ = sampler.step()?;
     /// assert_eq!(sampler.chain_ref().total_steps(), 1);
     /// # Ok::<(), McmcError>(())
@@ -760,8 +781,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, &P, &mut rng)?;
     ///
     /// sampler.run(1000)?;
     /// assert_eq!(sampler.chain_ref().total_steps(), 1000);
@@ -806,8 +826,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &T, &P, &mut rng)?;
     ///
     /// let continuation = sampler.run_chunk(3)?;
     /// assert_eq!(continuation.state(), &&1);
@@ -826,6 +845,10 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     }
 
     /// Run by-value steps and collect cloned states every `thin_interval` steps.
+    ///
+    /// A retained snapshot needs a clone whose observable contents cannot
+    /// change through later mutations. For shared mutable state, collect
+    /// independently owned observations instead.
     ///
     /// States are cloned after completed steps whose 1-based step number is
     /// divisible by `thin_interval`, counting from the start of this call.
@@ -850,8 +873,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Toggle, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, &Toggle, &mut rng)?;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
     ///
     /// let states = sampler.run_with_thinning(5, thin_interval)?;
@@ -906,8 +928,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)?;
     /// let mut energy = |state: &f64| 0.5 * state * state;
     ///
     /// let (_step, measurement) = sampler.step_observing(&mut energy)?;
@@ -943,8 +964,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, &P, &mut rng)?;
     /// let mut coordinate = |state: &S| state.0;
     ///
     /// let samples = sampler.run_observing(128, &mut coordinate)?;
@@ -1003,8 +1023,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Toggle, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &Flat, &Toggle, &mut rng)?;
     /// let mut coordinate = |state: &i32| *state;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
     ///
@@ -1063,8 +1082,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T).map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, &P, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &S| state.0;
     /// let mut stats = OnlineStats::new();
@@ -1130,9 +1148,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &Flat)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &Flat, &Toggle, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &i32| f64::from(*state);
     /// let mut stats = OnlineStats::new();
@@ -1196,8 +1212,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T).map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut finite = |state: &f64| {
     ///     if state.is_finite() { Ok(*state) } else { Err("non-finite") }
@@ -1238,8 +1253,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T).map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut nonnegative = |state: &f64| {
     ///     if *state >= 0.0 { Ok(*state) } else { Err("negative state") }
@@ -1306,9 +1320,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &Flat)
-    ///     .map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &Flat, &Toggle, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut coordinate = |state: &i32| Ok::<i32, Infallible>(*state);
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
@@ -1367,8 +1379,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// #     }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0.0, &T).map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, &P, &mut rng)
+    /// let mut sampler = Sampler::from_state(0.0, &T, &P, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut nonnegative = |state: &f64| {
     ///     if *state >= 0.0 { Ok(*state) } else { Err("negative state") }
@@ -1438,9 +1449,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &Flat)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &Flat, &Toggle, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &i32| Ok::<f64, Infallible>(f64::from(*state));
     /// let mut stats = OnlineStats::new();
@@ -1514,8 +1523,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)?;
     /// let step = sampler.step_mut()?;
     /// assert!(step.outcome().has_proposal());
     /// assert_eq!(sampler.chain_ref().total_steps(), 1);
@@ -1571,8 +1579,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut Spins, i: usize) { s.0[i] *= -1; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(Spins(vec![1; 20]), &Ising)?;
-    /// let mut sampler = Sampler::new(chain, &Ising, Flip, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(Spins(vec![1; 20]), &Ising, Flip, &mut rng)?;
     ///
     /// sampler.run_mut(1000)?;
     /// assert_eq!(sampler.chain_ref().total_steps(), 1000);
@@ -1632,8 +1639,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)?;
     ///
     /// let continuation = sampler.run_mut_chunk(3)?;
     /// assert_eq!(continuation.state().0, 1);
@@ -1652,6 +1658,10 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     }
 
     /// Run in-place steps and collect cloned states every `thin_interval` steps.
+    ///
+    /// A retained snapshot needs a clone whose observable contents cannot
+    /// change through later mutations. For shared mutable state, collect
+    /// independently owned observations instead.
     ///
     /// States are cloned after completed steps whose 1-based step number is
     /// divisible by `thin_interval`.
@@ -1680,8 +1690,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)?;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
     ///
     /// let states = sampler.run_mut_with_thinning(5, thin_interval)?;
@@ -1736,8 +1745,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)?;
     /// let mut coordinate = |state: &S| state.0;
     ///
     /// let (step, sample) = sampler.step_mut_observing(&mut coordinate)?;
@@ -1778,8 +1786,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)?;
     /// let mut coordinate = |state: &S| state.0;
     ///
     /// let samples = sampler.run_mut_observing(16, &mut coordinate)?;
@@ -1844,8 +1851,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)?;
     /// let mut coordinate = |state: &S| state.0;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
     ///
@@ -1903,8 +1909,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T).map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &S| state.0;
     /// let mut bins = BinningAnalysis::new();
@@ -1978,9 +1983,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &S| f64::from(state.0);
     /// let mut stats = OnlineStats::new();
@@ -2044,8 +2047,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T).map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut finite = |state: &S| {
     ///     if state.0.is_finite() { Ok(state.0) } else { Err("non-finite") }
@@ -2092,8 +2094,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T).map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut finite = |state: &S| {
     ///     if state.0.is_finite() { Ok(state.0) } else { Err("non-finite") }
@@ -2166,9 +2167,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)
-    ///     .map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut coordinate = |state: &S| Ok::<i32, Infallible>(state.0);
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
@@ -2232,8 +2231,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// #     fn undo(&mut self, s: &mut S, old: f64) { s.0 = old; }
     /// # }
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0.0), &T).map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &T, P, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0.0), &T, P, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut finite = |state: &S| {
     ///     if state.0.is_finite() { Ok(state.0) } else { Err("non-finite") }
@@ -2310,9 +2308,7 @@ impl<S, T: Target<S> + ?Sized, P: ProposalMut<S>, R: Rng + ?Sized> Sampler<'_, S
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &Flat)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, Toggle, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0), &Flat, Toggle, &mut rng)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &S| Ok::<f64, Infallible>(f64::from(state.0));
     /// let mut stats = OnlineStats::new();
@@ -2416,8 +2412,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = TargetLine;
     /// let mut proposal = ReflectAcrossMinusHalf;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(-1, &target)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(-1, &target, &mut proposal, &mut rng)?;
     ///
     /// let step = sampler.step_delayed()?;
     /// assert_eq!(step.outcome(), StepOutcome::Accepted);
@@ -2427,8 +2422,9 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     ///
     /// # Errors
     ///
-    /// Returns [`DelayedStepError`] when planning, numerical validation, or
-    /// accepted-move commit fails.
+    /// Returns [`DelayedStepError`] if planning, scoring the proposed state
+    /// ([`DelayedStepError::ProposedLogProb`]), computing the proposal ratio
+    /// ([`DelayedStepError::LogQRatio`]), numerical validation, or commit fails.
     pub fn step_delayed(&mut self) -> Result<DelayedStep<P::Info>, DelayedStepError<P::Error>> {
         self.chain
             .step_delayed(self.target, &mut self.proposal, self.rng)
@@ -2508,8 +2504,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = TargetLine;
     /// let mut proposal = ReflectAcrossMinusHalf;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(-1, &target)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(-1, &target, &mut proposal, &mut rng)?;
     ///
     /// let step = sampler.step_delayed_checked()?;
     /// assert_eq!(step.outcome(), StepOutcome::Accepted);
@@ -2519,8 +2514,9 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     ///
     /// # Errors
     ///
-    /// Returns [`DelayedStepError`] when planning, numerical validation,
-    /// accepted-move commit, or post-commit validation fails.
+    /// Returns the same errors as [`Self::step_delayed`], including
+    /// [`DelayedStepError::ProposedLogProb`] and [`DelayedStepError::LogQRatio`].
+    /// Post-commit validation can also fail.
     pub fn step_delayed_checked(
         &mut self,
     ) -> Result<DelayedStep<P::Info>, DelayedStepError<P::Error>>
@@ -2584,8 +2580,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target).map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)?;
     ///
     /// sampler.run_delayed(3)?;
     /// assert_eq!(*sampler.chain_ref().state(), 1);
@@ -2668,8 +2663,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target).map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)?;
     ///
     /// let continuation = sampler.run_delayed_chunk(3)?;
     /// assert_eq!(**continuation.state(), 1);
@@ -2708,8 +2702,10 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     ///
     /// Like [`run_delayed_chunk`](Self::run_delayed_chunk), repeated chunks on
     /// the same sampler preserve the chain counters and RNG stream exactly as a
-    /// one-shot run with the same total number of steps, and the returned
-    /// [`ChainCheckpoint`] resumes the next chunk.
+    /// one-shot run with the same total number of steps. Call the method again
+    /// to continue on the live sampler. To resume from the returned
+    /// [`ChainCheckpoint`] later, retain the matching target, proposal and RNG
+    /// state separately.
     ///
     /// # Examples
     ///
@@ -2764,8 +2760,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target).map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)?;
     ///
     /// // Record the selected family and post-step state for every step while
     /// // the sampler owns acceptance, then resume from the continuation.
@@ -2812,11 +2807,14 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
 
     /// Run delayed-commit steps and collect cloned states every `thin_interval` steps.
     ///
+    /// A retained snapshot needs a clone whose observable contents cannot
+    /// change through later mutations. For shared mutable state, collect
+    /// independently owned observations instead.
+    ///
     /// States are cloned after completed steps whose 1-based step number is
     /// divisible by `thin_interval`.
     ///
     /// ```
-    /// # use std::assert_matches;
     /// use core::convert::Infallible;
     /// use markov_chain_monte_carlo::prelude::delayed::*;
     /// use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -2866,9 +2864,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(S(0), &target)
-    ///     .map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(S(0), &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)?;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
     ///
@@ -2926,8 +2922,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target).map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)?;
     /// let mut coordinate = |state: &i32| *state;
     ///
     /// let (_step, sample) = sampler.step_delayed_observing(&mut coordinate)?;
@@ -2998,8 +2993,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target).map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)?;
     /// let mut coordinate = |state: &i32| *state;
     ///
     /// let samples = sampler.run_delayed_observing(3, &mut coordinate)?;
@@ -3061,9 +3055,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)?;
     /// let mut coordinate = |state: &i32| *state;
     /// let thin_interval = ThinningInterval::MIN.saturating_add(1);
@@ -3123,10 +3115,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &i32| f64::from(*state);
@@ -3196,10 +3185,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &i32| f64::from(*state);
@@ -3266,10 +3252,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut positive = |state: &i32| {
@@ -3318,10 +3301,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut nonnegative = |state: &i32| {
@@ -3391,10 +3371,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStepError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStepError::Step)?;
     /// let mut coordinate = |state: &i32| Ok::<i32, Infallible>(*state);
@@ -3462,10 +3439,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut nonnegative = |state: &i32| {
@@ -3539,10 +3513,7 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     /// let target = Flat;
     /// let mut proposal = Toggle;
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(0, &target)
-    ///     .map_err(DelayedStepError::Mcmc)
-    ///     .map_err(ObservedStreamError::Step)?;
-    /// let mut sampler = Sampler::new(chain, &target, &mut proposal, &mut rng)
+    /// let mut sampler = Sampler::from_state(0, &target, &mut proposal, &mut rng)
     ///     .map_err(DelayedStepError::Mcmc)
     ///     .map_err(ObservedStreamError::Step)?;
     /// let mut coordinate = |state: &i32| Ok::<f64, Infallible>(f64::from(*state));
@@ -3621,8 +3592,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Iterator
     /// }
     ///
     /// let mut rng = StdRng::seed_from_u64(42);
-    /// let chain = Chain::new(Val(0.0), &Flat)?;
-    /// let mut sampler = Sampler::new(chain, &Flat, &Walk, &mut rng)?;
+    /// let mut sampler = Sampler::from_state(Val(0.0), &Flat, &Walk, &mut rng)?;
     ///
     /// // Take exactly 100 steps using iterator
     /// let errors: Vec<_> = sampler.by_ref().take(100).filter_map(Result::err).collect();
@@ -3886,7 +3856,7 @@ mod tests {
         let chain = Chain::new(Scalar(1.0), &Normal).unwrap();
         let sampler = sampler!(chain, &Normal, &Walk { width: 1.0 }, &mut rng);
         let chain = sampler.into_chain();
-        assert_eq!(chain.state, Scalar(1.0));
+        assert_eq!(chain.state(), &Scalar(1.0));
     }
 
     #[test]
@@ -4048,7 +4018,7 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_invalid_current_log_prob_without_reusing_cache() {
+    fn new_recomputes_invalid_cached_log_prob() {
         struct ValidTarget;
         impl Target<Scalar> for ValidTarget {
             fn log_prob(&self, _: &Scalar) -> f64 {
@@ -4200,6 +4170,58 @@ mod tests {
 
         assert_matches!(result, Err(McmcError::NanLogQRatio));
         assert_eq!(sampler.chain_ref().total_steps(), 0);
+    }
+
+    #[test]
+    fn into_parts_preserves_owned_proposal_and_chain() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut sampler =
+            Sampler::from_state(Scalar(0.0), &Normal, Walk { width: 1.0 }, &mut rng).unwrap();
+        sampler.run(3).unwrap();
+        sampler.proposal_mut().width = 2.0;
+        let (chain, proposal) = sampler.into_parts();
+        let mut resumed = Sampler::new(chain, &Normal, proposal, &mut rng).unwrap();
+        assert_eq!(resumed.proposal_ref().width, 2.0);
+        resumed.run(1).unwrap();
+        assert_eq!(resumed.chain_ref().total_steps(), 4);
+    }
+
+    #[test]
+    fn bulk_observers_retain_each_post_step_state_in_order() {
+        let proposal = Walk { width: 1.0 };
+        let mut reference = Chain::new(Scalar(0.0), &Normal).unwrap();
+        let mut rng = StdRng::seed_from_u64(42);
+        let expected: Vec<_> = (0..64)
+            .map(|_| {
+                let _ = reference.step(&Normal, &proposal, &mut rng).unwrap();
+                reference.state().0
+            })
+            .collect();
+        assert!(reference.accepted() > 0 && reference.rejected() > 0);
+        for mode in 0..4 {
+            let mut rng = StdRng::seed_from_u64(42);
+            let mut sampler =
+                Sampler::from_state(Scalar(0.0), &Normal, &proposal, &mut rng).unwrap();
+            let mut value = |s: &Scalar| s.0;
+            let mut fallible = |s: &Scalar| Ok::<_, ObservationFailure>(s.0);
+            let mut actual = Vec::new();
+            match mode {
+                0 => actual = sampler.run_observing(64, &mut value).unwrap().into_vec(),
+                1 => {
+                    actual = sampler
+                        .try_run_observing(64, &mut fallible)
+                        .unwrap()
+                        .into_vec();
+                }
+                2 => sampler
+                    .run_observing_into(64, &mut value, &mut actual)
+                    .unwrap(),
+                _ => sampler
+                    .try_run_observing_into(64, &mut fallible, &mut actual)
+                    .unwrap(),
+            }
+            assert_eq!(actual, expected, "bulk observer {mode}");
+        }
     }
 
     #[test]
@@ -4496,7 +4518,7 @@ mod tests {
     }
 
     #[test]
-    fn try_step_observing_skips_error() {
+    fn try_step_observing_skips_observation_on_step_error() {
         let mut rng = StdRng::seed_from_u64(42);
         let chain = Chain::new(Scalar(0.0), &Normal).unwrap();
         let mut sampler = sampler!(chain, &Normal, &NanLogQProposal, &mut rng);

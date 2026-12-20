@@ -13,6 +13,7 @@ compatible = [ "context.os", "context.architecture", "context.cpu" ]
 
 [probes]
 rustc = [ "rustc", "--version", "--verbose" ]
+build-policy = [ "research-repo-tools", "performance", "cargo-fingerprint" ]
 
 [dependencies]
 criterion = "Cargo.lock"

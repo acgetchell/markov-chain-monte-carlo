@@ -1,6 +1,6 @@
 # Release flow integration
 
-The [release guide](../RELEASING.md) and [recovery guide](../RECOVERING_RELEASES.md) follow RRT 0.3.6's shipped Cargo workflow. The Just recipes invoke the
+The [release guide](../RELEASING.md) and [recovery guide](../RECOVERING_RELEASES.md) follow RRT 0.3.7's shipped Cargo workflow. The Just recipes invoke the
 locked controller. Each clean checkout uses a stable external controller environment so a fresh shell can resume the same journal.
 
 | MCMC policy | What the shared commands verify |
@@ -15,20 +15,25 @@ locked controller. Each clean checkout uses a stable external controller environ
 ## Rehearsing the release
 
 The MCMC candidate integration fixture interrupts the second trial, resumes the checkpoint, commits the report and accepts signed CI evidence.
-It runs both hosted benchmark commands with all four assets and a substituted crate. The publishing fixture checks the immutable target and registry checksum.
+It runs the receiver, verifier and final inventory check with all four assets. It rejects both a substituted crate and a replacement with the same bytes
+under a new asset ID. The publishing fixture checks the immutable target and registry checksum.
 
-RRT's public consumer fixtures exercise the provider operations in disposable repositories. With the v0.3.6 supplier source at `$RRT_SOURCE`,
-run these from the prepared MCMC environment. The fixture scripts import the installed package and supply GitHub and crates.io responses locally.
+RRT's public consumer fixtures exercise the provider operations in disposable repositories. With the v0.3.7 supplier source at `$RRT_SOURCE`,
+run these from the prepared MCMC environment. The fixtures import the installed package and supply GitHub and crates.io responses locally.
 
 ```bash
-uv run --locked --group dev python -I "$RRT_SOURCE/tests/releases/public_workflow_consumer.py" \
-  TestMaintainerWorkflow.test_staging_controller_resumes_the_original_journal_across_processes
-uv run --locked --group dev python -I "$RRT_SOURCE/tests/releases/public_registry_workflow_consumer.py" \
-  TestRegistryWorkflows.test_cargo_release_stages_reviews_dispatches_resumes_and_verifies
+staging="$RRT_SOURCE/tests/performance/public_release_target_consumer.py::TestReleaseStaging"
+uv run --locked --group dev research-repo-tools toolchain run -- python -I -B -m pytest -p no:cacheprovider --import-mode=prepend \
+  "$RRT_SOURCE/tests/releases/public_workflow_consumer.py::TestMaintainerWorkflow::test_staging_controller_resumes_the_original_journal_across_processes" \
+  "$RRT_SOURCE/tests/releases/public_registry_workflow_consumer.py::TestRegistryWorkflows::test_cargo_release_stages_reviews_dispatches_resumes_and_verifies" \
+  "${staging}::test_review_and_publish_require_the_original_successful_benchmark" \
+  "${staging}::test_resume_failed_fetch_rechecks_the_original_and_recovery_at_review_and_publish" \
+  "${staging}::test_resume_failed_confirmation_rechecks_the_original_and_recovery_at_review_and_publish"
 ```
 
 The staging test checks the saved asset ID and original journal across separate processes. The registry test checks reviewed publication, a pending deployment
-and a visible version after an uncertain upload. Conflicting provider records must fail before another dispatch.
+and a visible version after an uncertain upload. The benchmark tests require successful verification and draft confirmation on the same attempt.
+They also exercise recovery after transient failures in either draft read.
 
 ## Release tracking
 

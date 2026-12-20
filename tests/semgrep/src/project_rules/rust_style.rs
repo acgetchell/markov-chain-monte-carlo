@@ -182,6 +182,41 @@ fn clippy_expect_without_reason(value: usize) -> f64 {
     value as f64
 }
 
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(
+    clippy::cast_precision_loss,
+    // reason = "commented out"
+)]
+fn multiline_expect_without_reason(value: usize) -> f64 {
+    value as f64
+}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "demonstrate a documented outer lint expectation",
+)]
+fn documented_outer_expect(value: usize) -> f64 {
+    value as f64
+}
+
+mod inner_expect {
+    // ruleid: mcmc.rust.expect-requires-reason
+    #![expect(dead_code)]
+}
+
+mod multiline_inner_expect {
+    // ruleid: mcmc.rust.expect-requires-reason
+    #![expect(
+        dead_code,
+    )]
+}
+
+mod documented_inner_expect {
+    // ok: mcmc.rust.expect-requires-reason
+    #![expect(dead_code, reason = "demonstrate a documented inner lint expectation")]
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

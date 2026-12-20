@@ -110,7 +110,12 @@ fn reranked_prefixes_match_pinned_scipy_and_arviz_references() {
                 }
             }
             let tail = TailEss::estimate(&chains).unwrap();
-            if tail.lower().is_ok() && tail.upper().is_ok() {
+            check_estimate(prefix, "q05_ess", tail.lower().map(EssEstimate::value));
+            check_estimate(prefix, "q95_ess", tail.upper().map(EssEstimate::value));
+            if ["q05_ess", "q95_ess"]
+                .iter()
+                .all(|name| prefix["unavailable"].get(*name).is_none())
+            {
                 check_estimate(prefix, "tail_ess", Ok(tail.value().unwrap()));
             } else {
                 assert_eq!(tail.value(), None);

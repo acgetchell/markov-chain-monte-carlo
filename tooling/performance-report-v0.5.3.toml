@@ -1,0 +1,7 @@
+# Reproduce only the retained v0.5.3 acquisition with its original declaration.
+schema = 2
+current = "docs/performance/current.md"
+archive = "docs/performance/runs"
+title = "MCMC stepping benchmark timings by trial"
+measurement = "tooling/measurement-v0.5.3.toml"
+release = true

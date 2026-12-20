@@ -116,7 +116,7 @@ changing numerical semantics, or changing acceptance/error behavior.
 
 ### Python Tooling
 
-- Use the exact published `research-repo-tools==0.3.6` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
+- Use the exact published `research-repo-tools==0.3.7` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
   belong upstream. Keep MCMC workload policy in `tooling/` and consumer checks in `tests/tooling/`.
   The shared changelog CLI owns prepared citation-date selection through `changelog.date-source = "citation"`.
 - The immutable v0.5.2 tag preserves the
@@ -134,16 +134,17 @@ changing numerical semantics, or changing acceptance/error behavior.
   The SARIF converters use the same shared Cargo
   catalog. See [the migration record](docs/dev/shared-maintenance-migration.md).
 - Adopt a newer shared package and its Python baseline with `just shared-python-plan VERSION`, then `just shared-python-update VERSION`. These standalone
-  commands update both exact package pins, shared Python-tool versions, Python mirrors, lockfile, environment, and notebook kernel. Do not manually bump the
+  commands update the dev, notebook and tooling pins, shared Python tools, Python mirrors, lockfile, environment and notebook kernel. Do not manually bump the
   Python mirrors or add independent pytest, Ruff, or Ty version constraints.
   After standalone adoption, align `dependency-sources.toml` with the new pin. The Python dependency updater handles that alignment when it adopts a newer
   compatible supplier. For either path, align the isolated release runners' exact pin and resolution cutoff and the reusable Dependabot workflow's commit.
-  Let uv select a package-compatible Python for the isolated runners.
-- Semgrep shares the root Python 3.15 environment and lockfile. Preserve its native-wheel requirement and the root compatibility overrides for PyJWT,
-  MCP, OpenTelemetry, wcmatch, and Python 3.15 Windows wheels. The shared Semgrep commands own scanner execution, fixtures, and the Linux stack-limit
+  Let uv select a package-compatible Python for the isolated runners. Keep `inherit-rust` and `inherit-rust-msrv` enabled. When the channel advances,
+  review the MSRV change and align `clippy.toml` and `benches/diagnostic_backends/Cargo.toml` with the root manifest.
+- Request RRT's `semgrep` extra only in `dev`. Preserve the native-wheel requirement, RRT's shared overrides, the PyJWT floor and Python 3.15 Windows wheels.
+  Semgrep declares its own OpenTelemetry family. The shared Semgrep commands own scanner execution, fixtures, and the Linux stack-limit
   workaround.
   SARIF uses the same `just semgrep` scan and the shared current-report gate; keep its explicit Git glob scope aligned with the project rule paths.
-  The published shared setup and fixture commands verify the scanner selected by the root lock; no local version override is needed after #222's adoption.
+  Use `just semgrep-validate` for rule changes. Shared validation, fixtures and scans verify the scanner selected by the root lock.
 - When repository tooling pins lag behind an available stable release, run `just update` and retain its reviewed manifest and lockfile changes. An installed
   newer uv conflicting with `[tool.uv].required-version` is a reason to update the repository, not to keep using an older uv for validation. The update recipe
   bootstraps uv without the stale project pin. Do not bypass version requirements or hand-edit generated pins; resume validation after the managed update.

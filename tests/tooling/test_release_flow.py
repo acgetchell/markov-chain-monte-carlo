@@ -20,6 +20,7 @@ WORKFLOW = ROOT / ".github/workflows/prepare-release.yml"
         ("release-preflight", "workflow preflight", []),
         ("release-stage", "workflow stage", ["--recover-draft", "17", "23"]),
         ("release-benchmarks", "workflow benchmarks", ["v0.5.4", "--recover-run", "53"]),
+        ("release-benchmarks", "workflow benchmarks", ["v0.5.4", "--resume-fetch", "53"]),
         ("release-inspect", "workflow inspect", ["v0.5.4"]),
         ("release-review", "workflow review", ["v0.5.4"]),
         ("release-publish", "workflow publish", ["v0.5.4"]),

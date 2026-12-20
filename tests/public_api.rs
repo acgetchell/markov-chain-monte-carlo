@@ -15,11 +15,24 @@ use markov_chain_monte_carlo::{
     ProposalDensityReport, ProposalMut, RankNormalizedSplitRhat, SampleBuffer, Sampler, SplitRhat,
     SplitRhatError, StatisticsError, Step, StepOutcome, StepRejectionReason, Target,
     ThinningInterval, Trace, TraceError, TraceRecord, TraceRecorder, TraceStepOutcome,
-    TryObservedMutStepResult,
+    TryObservable, TryObservedMutStepResult,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 #[cfg(feature = "serde")]
 use serde_json::{Error as JsonError, json, to_value};
+
+#[test]
+fn erased_callbacks_are_observables() {
+    let measure: &mut dyn FnMut(&i32) -> i32 = &mut |x| x + 1;
+    assert_eq!(Observable::observe(measure, &2), 3);
+    let try_measure: &mut dyn FnMut(&i32) -> Result<u32, &'static str> =
+        &mut |x| u32::try_from(*x).map_err(|_| "negative");
+    assert_eq!(TryObservable::try_observe(try_measure, &2), Ok(2));
+    assert_eq!(
+        TryObservable::try_observe(try_measure, &-1),
+        Err("negative")
+    );
+}
 
 #[test]
 fn continuous_diagnostics_share_root_and_testing_types() {

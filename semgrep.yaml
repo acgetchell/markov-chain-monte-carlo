@@ -523,9 +523,11 @@ rules:
         - "/examples/**/*.rs"
       exclude:
         - "/tests/semgrep/**"
-    patterns:
-      - pattern-regex: '^\s*#\s*\[\s*expect\s*\([^\]\n]*\)\s*\]'
-      - pattern-not-regex: '\breason\s*='
+    # Consume comments as units so a commented-out reason cannot justify a lint.
+    pattern-regex: |-
+      (?mx) ^[ \t]*\#\s*!?\s*\[\s*expect\s*\(
+      (?: //[^\n]*+ | (?>/\*(?s:.*?)\*/) | (?!\breason\s*=)[^/\]\)] )*
+      \)\s*\]
 
   - id: mcmc.github-actions.external-action-sha-pinned
     languages:

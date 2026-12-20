@@ -59,6 +59,9 @@ A benchmark name is a workload contract, not merely a display label. Keep a name
 count, target and proposal, expected outcome path, and output ownership remain comparable. Rename the benchmark when any of those dimensions changes
 materially. The Python regression tests protect the two current lifecycle patterns.
 
+The thinning benchmarks now pass each retained slice to `black_box`. When comparing them with older runs that exposed only the sample count,
+rerun both revisions with the same harness before attributing a change to the sampler.
+
 The local report displays both benchmark-harness hash prefixes. Different hashes are an audit signal, not automatic proof that a comparison is invalid:
 source may need to change to follow a compatible API. When hashes differ, review every shared name against this contract before accepting the report.
 
@@ -106,10 +109,16 @@ After making an implementation change, run `just bench-latest-vs-last current-ch
 Criterion baselines, not tagged release evidence. Keep the raw samples and record the host/toolchain and working-tree changes if using them in research.
 The shared release-baseline command requires a clean checkout at an existing stable tag; it cannot certify this untagged checkout as that release.
 
-New reports use `docs/performance/current.md`. Retained runs and the generated archive index use `docs/performance/runs/`.
+Open the [current report](performance/current.md) or browse the [retained run index](performance/runs/README.md).
 RRT versions its evidence envelope independently of MCMC's reports. Each complete run has a `research-repo-tools/evidence/v1` envelope
 that binds the payload digest and source provenance. The JSON pair is authoritative; shared CSV exports
 preserve points, bounds, confidence levels when known, units, and coverage. Source/harness inventories use shared versioned fingerprints.
+
+For new local and release measurements, RRT's `performance cargo-fingerprint` records the Cargo profiles, features, configuration and build
+environment as versioned digests. The paired release check compares these digests and the full Criterion lockfile entry across phases.
+The v0.5.3 report retains its original build probe in `tooling/measurement-v0.5.3.toml`. A change to the probe requires a fresh acquisition.
+While the exact v0.5.3 run remains current, `just performance-check` and `just performance-doc` reproduce it with that frozen policy.
+Explicit promotions and successor runs use `tooling/measurement-release-signal.toml`.
 
 For a working-tree measurement, the recorded Git revision identifies the base
 commit. The run's `evidence.json` records the SHA-256 of each exported file in
@@ -194,7 +203,7 @@ compatible published predecessor.
 
 #### Starting an approved series
 
-RRT 0.3.6 can verify the accepted candidate after its immutable GitHub Release
+RRT 0.3.7 can verify the accepted candidate after its immutable GitHub Release
 joins the series, provided its tag, commit, workload contract, and preceding
 history match the original acquisition. Use this procedure for a separately
 reviewed new series. [RRT #274](https://github.com/acgetchell/research-repo-tools/issues/274)
@@ -254,7 +263,8 @@ the acceptance containing the publication receipt, and the signed Cargo archive 
 `just release-benchmarks "$TAG"` dispatches verification for the exact receipt digest. A checkout-free
 job receives the original asset IDs and bytes through RRT. The read-only
 checkout verifies the retained acquisition and acceptance without sampling.
-Identical staging retries reuse the original assets and reject conflicts.
+The final `confirm-draft` job checks the live inventory against the same transfer. Replacing an asset with identical bytes under a new ID fails confirmation.
+For transient read failures, follow [benchmark dispatch recovery](RECOVERING_RELEASES.md#recover-the-benchmark-dispatch).
 
 The candidate archive retains the complete paired schedule, every original
 Criterion raw file required by the measurement declaration, source/host/toolchain provenance, and the final acceptance
@@ -283,7 +293,7 @@ uv run --locked --group dev research-repo-tools release evidence archive inspect
 
 Use the retained complete run and report for performance comparisons. Keep both
 trials and their provenance together.
-[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/candidate-reuse-api.md#public-interfaces)
+[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/candidate-reuse-api.md#public-interfaces)
 
 Timing ratios and marginal bounds do not establish significance, convergence, mixing,
 or effective sample size. Research comparisons need invariant-distribution or equilibrium

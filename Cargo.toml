@@ -30,10 +30,10 @@ keywords = [ "mcmc", "markov-chain", "monte-carlo", "sampling", "metropolis-hast
 categories = [ "science", "mathematics", "algorithms" ]
 
 [dependencies]
-rand = "0.10.4"
+rand = "0.10.5"
 statrs = { version = "0.19.1", default-features = false, features = [ "std" ] }
-serde = { version = "1.0.229", features = [ "derive" ], optional = true }
-tracing = { version = "0.1.44", default-features = false, features = [ "std" ], optional = true }
+serde = { version = "1.0.230", features = [ "derive" ], optional = true }
+tracing = { version = "0.1.45", default-features = false, features = [ "std" ], optional = true }
 
 [features]
 benchmarks = [  ]
@@ -48,7 +48,7 @@ approx = { version = "0.7.0", default-features = false, features = [ "array_impl
 criterion = "0.8.2"
 proptest = "1.12.0"
 serde_json = "1.0.157"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = [ "fmt", "registry" ] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = [ "fmt", "registry" ] }
 
 [[example]]
 name = "benchmark_distributions"

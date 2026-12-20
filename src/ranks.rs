@@ -24,7 +24,7 @@ pub enum PooledRankError {
         /// Zero-based original draw position within that chain.
         sample_index: usize,
     },
-    /// The pooled count exceeds `min(2^50, usize::MAX)` or overflows `usize`.
+    /// The pooled count exceeds `2^50` or cannot fit the indexed rank workspace.
     #[non_exhaustive]
     TooManySamples {
         /// Number of draws counted before the rejected addition.
@@ -77,6 +77,7 @@ impl Error for PooledRankError {}
 /// average of their occupied one-based ranks. No normal-score transformation,
 /// jitter, warmup removal, or chain splitting occurs. Recompute ranks after
 /// selecting a prefix; ranks from the complete run do not describe that prefix.
+/// For the diagnostic plots, see [Vehtari et al., Section 4.5](https://arxiv.org/html/1903.08008v5#S4.SS5).
 ///
 /// Unlike split diagnostics, plotting accepts a single chain, unequal lengths,
 /// and constant chains. A constant pool has rank `(S+1)/2` everywhere. Discrete
@@ -177,13 +178,16 @@ impl PooledRanks {
 }
 
 /// Cap ranks at `2^50` to preserve the fractional offsets used by shared
-/// normal-score diagnostics, and at `usize::MAX` for the architecture's storage.
+/// normal-score diagnostics, and by the layout of the largest per-draw buffer.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "shared rank precision bound is crate-internal"
 )]
 pub(super) fn max_ranked_samples() -> usize {
-    usize::try_from(1_u64 << 50).unwrap_or(usize::MAX)
+    let workspace_limit = isize::MAX.unsigned_abs() / size_of::<(usize, f64)>();
+    usize::try_from(1_u64 << 50)
+        .unwrap_or(usize::MAX)
+        .min(workspace_limit)
 }
 
 /// Reject count overflow and unsupported rank precision before allocation.
@@ -236,6 +240,17 @@ pub(super) fn rank_transform(
 #[cfg(test)]
 mod tests {
     use super::{PooledRankError, checked_rank_count, max_ranked_samples};
+
+    #[test]
+    fn rank_limit_fits_the_indexed_workspace() {
+        use std::alloc::Layout;
+
+        let limit = max_ranked_samples();
+        assert!(Layout::array::<(usize, f64)>(limit).is_ok());
+        if (limit as u128) < (1_u128 << 50) {
+            assert!(Layout::array::<(usize, f64)>(limit + 1).is_err());
+        }
+    }
 
     #[test]
     fn rank_counts_reject_precision_and_storage_overflow_before_allocation() {

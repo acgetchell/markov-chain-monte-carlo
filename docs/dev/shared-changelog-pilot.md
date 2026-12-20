@@ -1,13 +1,13 @@
 # Shared changelog adoption (#157)
 
 This record describes the original `research-repo-tools==0.1.1` changelog adoption,
-which resolved four gaps found during the 0.1.0 pilot. The current pin is v0.2.5;
-the [maintenance migration](shared-maintenance-migration.md) covers its broader
+which resolved four gaps found during the 0.1.0 pilot. The
+[maintenance migration](shared-maintenance-migration.md) records the current pin and broader
 setup, release, review, and notebook ownership and consumer verification.
 
 ## Ownership and commands
 
-The `tooling` dependency group pins the package; `dev` includes that group.
+The `tooling`, `dev` and `notebook` dependency groups each pin the same published version.
 `uv.lock` resolves it from PyPI. Local setup and CI use the locked environment
 without a sibling checkout or local wheel. The local development-pin updater
 retains included tooling constraints and does not automatically upgrade this pin.
@@ -117,9 +117,9 @@ and PR review; #157 can close when the adoption is merged.
 ## Upgrading the shared package
 
 1. Run `just shared-python-plan VERSION` for the candidate exact published version.
-2. Review the plan, then run `just shared-python-update VERSION`. This updates both
+2. Review the plan, then run `just shared-python-update VERSION`. This updates all three
    shared-package pins, Python mirrors, lockfile, environment, and notebook kernel.
-   Align the registry-only release workflow's package pin and resolution cutoff.
+   Align the dependency source, isolated release pins and resolution cutoffs, and reusable Dependabot workflow.
 3. Repeat preview, generation, repeated generation, prospective-date, failure
    preservation, and root/archive extraction comparisons. Review package policy
    changes and generated history.

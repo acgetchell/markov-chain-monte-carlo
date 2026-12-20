@@ -94,8 +94,8 @@ def staging_receipt(target: ReleaseTarget, payloads: dict[str, bytes]) -> dict[s
 
 def install_transfer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: ReleaseTarget, payloads: dict[str, bytes], *, published: bool = False
-) -> dict[str, Any]:
-    """Install provider responses under the real RRT receipt reader."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the original receipt and the independent live asset inventory."""
     data = staging_receipt(target, payloads)
     observed = deepcopy(data["assets"])
     for key, value in {
@@ -133,10 +133,11 @@ def install_transfer(
         return payloads[name]
 
     monkeypatch.setattr("research_repo_tools.release_staging._observe_release_target", release)
+    monkeypatch.setattr("research_repo_tools.staged_benchmark._observe_release_target", release)
     if published:
         monkeypatch.setattr(release_publishing, "lookup_release", release)
     monkeypatch.setattr("research_repo_tools.release_staging._download", download)
-    return data
+    return data, observed
 
 
 class EvidenceProvider:
@@ -216,7 +217,7 @@ class EvidenceProvider:
                 "head_repository_id": 11,
             },
             "package": {"name": "markov-chain-monte-carlo", "version": "0.5.42"},
-            "archive": {"file": "markov-chain-monte-carlo-0.5.42.crate", "sha256": hashlib.sha256(self.crate).hexdigest(), "tools": CARGO_TOOLS},
+            "archive": {"file": "markov-chain-monte-carlo-0.5.42.crate", "sha256": hashlib.sha256(self.crate).hexdigest(), "tools": CARGO_TOOLS.copy()},
         }
         self.certificate = {"runInvocationURI": f"https://github.com/{REPOSITORY}/actions/runs/101/attempts/2", "buildTrigger": "push"}
         self.responses: dict[str, Any] = {

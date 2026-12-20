@@ -59,6 +59,10 @@ impl<P: TunableProposal + ?Sized> TunableProposal for &mut P {
 /// This is scalar tuning, not covariance adaptation or a guarantee of attaining
 /// the requested acceptance rate. Choose bounds appropriate to the proposal.
 ///
+/// A panic after a transition commits can interrupt the tuning update.
+/// If unwinding is caught, restore the chain, proposal, tuner and RNG together
+/// from a consistent point before continuing warmup.
+///
 /// Reuse this value across warmup chunks to preserve the learning schedule,
 /// independently of chain counter resets. Chain checkpoints do not contain this
 /// controller or the proposal's tuned parameters. Same-build continuation also
@@ -87,8 +91,7 @@ impl<P: TunableProposal + ?Sized> TunableProposal for &mut P {
 /// let mut tuning = AdaptiveScale::new(0.1, 0.44, 0.001..=100.0)?;
 /// let mut rng = StdRng::seed_from_u64(42);
 /// # let run = (|| -> Result<(), McmcError> {
-/// let chain = Chain::new(0.0, &Normal)?;
-/// let mut sampler = Sampler::new(chain, &Normal, Walk { width: 0.1 }, &mut rng)?;
+/// let mut sampler = Sampler::from_state(0.0, &Normal, Walk { width: 0.1 }, &mut rng)?;
 /// sampler.warm_up(2_000, &mut tuning)?;
 /// sampler.reset_counters();
 /// sampler.run(1_000)?; // Fixed width throughout production.

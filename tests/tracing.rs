@@ -5,7 +5,7 @@
 use core::{cell::Cell, mem};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 
 use approx::assert_relative_eq;
@@ -18,6 +18,7 @@ use markov_chain_monte_carlo::prelude::{
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id};
+use tracing::subscriber::{NoSubscriber, with_default};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
@@ -88,7 +89,7 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Capture {
 
 fn capture(run: impl FnOnce()) -> Records {
     let capture = Capture::default();
-    tracing::subscriber::with_default(Registry::default().with(capture.clone()), run);
+    with_default(Registry::default().with(capture.clone()), run);
     // Callsite registration in another thread may still hold the subscriber.
     mem::take(&mut *capture.0.lock().unwrap())
 }
@@ -265,11 +266,19 @@ fn scoped_workers_keep_seeded_sampling_and_tracing_independent() {
 
     let baselines = [21, 42].map(|seed| (seed, run(seed)));
     thread::scope(|scope| {
-        for &(seed, baseline) in &baselines {
+        // If a peer fails to enter its span, dropping its sender wakes the waiter.
+        let (first, from_first) = mpsc::sync_channel(1);
+        let (second, from_second) = mpsc::sync_channel(1);
+        let peers = [(first, from_second), (second, from_first)];
+        for ((seed, baseline), (ready, peer)) in baselines.into_iter().zip(peers) {
             scope.spawn(move || {
                 let records = capture(|| {
                     tracing::debug_span!(target: "markov_chain_monte_carlo", "worker_chain", seed)
-                        .in_scope(|| assert_eq!(run(seed), baseline));
+                        .in_scope(|| {
+                            ready.send(()).unwrap();
+                            peer.recv().unwrap();
+                            assert_eq!(run(seed), baseline);
+                        });
                 });
 
                 assert_eq!(records.spans.len(), 2);
@@ -283,6 +292,99 @@ fn scoped_workers_keep_seeded_sampling_and_tracing_independent() {
             });
         }
     });
+}
+
+struct ResourceProbe(Arc<()>);
+
+impl<S: Subscriber> Layer<S> for ResourceProbe {
+    fn on_event(&self, _: &Event<'_>, _: Context<'_, S>) {
+        assert_eq!(
+            Arc::strong_count(&self.0),
+            1,
+            "proposal still holds resource"
+        );
+    }
+}
+
+struct Rejected(Weak<()>);
+
+impl Target<Arc<()>> for Rejected {
+    fn log_prob(&self, state: &Arc<()>) -> f64 {
+        if self.0.ptr_eq(&Arc::downgrade(state)) {
+            f64::NEG_INFINITY
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Proposal<Arc<()>> for Rejected {
+    fn propose<R: Rng + ?Sized>(&self, _: &Arc<()>, _: &mut R) -> Arc<()> {
+        self.0.upgrade().unwrap()
+    }
+}
+
+impl DelayedProposal<Arc<()>> for Rejected {
+    type Plan = Arc<()>;
+    type Info = ();
+    type Error = core::convert::Infallible;
+
+    fn propose_plan<R: Rng + ?Sized>(
+        &mut self,
+        _: &Arc<()>,
+        _: &mut R,
+    ) -> Result<Option<Self::Plan>, Self::Error> {
+        Ok(Some(self.0.upgrade().unwrap()))
+    }
+
+    fn proposed_log_prob<T: Target<Arc<()>> + ?Sized>(
+        &self,
+        _: &Arc<()>,
+        plan: &Self::Plan,
+        target: &T,
+    ) -> Result<f64, Self::Error> {
+        Ok(target.log_prob(plan))
+    }
+
+    fn info(&self, _: &Self::Plan) {}
+
+    fn commit<R: Rng + ?Sized>(
+        &mut self,
+        state: &mut Arc<()>,
+        plan: Self::Plan,
+        _: &mut R,
+    ) -> Result<(), Self::Error> {
+        *state = plan;
+        Ok(())
+    }
+}
+
+#[test]
+fn rejected_resources_are_released_before_synchronous_events() {
+    let resource = Arc::new(());
+    let mut proposal = Rejected(Arc::downgrade(&resource));
+    let target = Rejected(Arc::downgrade(&resource));
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut chain = Chain::new(Arc::new(()), &target).unwrap();
+    let events = Capture::default();
+    let subscriber = Registry::default()
+        .with(ResourceProbe(resource))
+        .with(events.clone());
+    with_default(subscriber, || {
+        for step in [
+            chain.step(&target, &proposal, &mut rng).unwrap(),
+            chain
+                .step_delayed(&target, &mut proposal, &mut rng)
+                .unwrap(),
+            chain
+                .step_delayed_checked(&target, &mut proposal, &mut rng)
+                .unwrap(),
+        ] {
+            assert!(!step.outcome().is_accepted());
+        }
+    });
+    assert_eq!(chain.rejected(), 3);
+    assert_eq!(events.0.lock().unwrap().events.len(), 3);
 }
 
 #[test]
@@ -543,8 +645,7 @@ fn subscription_preserves_seeded_results_rng_and_target_evaluations() {
             rng.random(),
         )
     }
-    let baseline =
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), run);
+    let baseline = with_default(NoSubscriber::default(), run);
     let records = capture(|| assert_eq!(run(), baseline));
     assert_eq!(records.events.len(), 400);
     let filtered = Capture::default();
@@ -553,6 +654,6 @@ fn subscription_preserves_seeded_results_rng_and_target_evaluations() {
             .clone()
             .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
     );
-    tracing::subscriber::with_default(subscriber, || assert_eq!(run(), baseline));
+    with_default(subscriber, || assert_eq!(run(), baseline));
     assert!(filtered.0.lock().unwrap().events.is_empty());
 }

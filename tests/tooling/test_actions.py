@@ -20,11 +20,17 @@ def actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def action_snapshot(root: Path) -> dict[str, bytes]:
+    """Include added and removed files as well as changes to existing bytes."""
+    paths = sorted(root.rglob("*"), key=lambda path: path.relative_to(root).as_posix())
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in paths if path.is_file()}
+
+
 def test_declared_pins_pass_without_resolution_or_file_changes(actions: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    before = {path: path.read_bytes() for path in actions.rglob("*") if path.is_file()}
+    before = action_snapshot(actions)
     assert action_checks.check(actions, actions / ".github/action-updates.toml", INPUTS) == 0
     assert "offline, no files changed" in capsys.readouterr().out
-    assert all(path.read_bytes() == data for path, data in before.items())
+    assert action_snapshot(actions) == before
 
 
 @pytest.mark.parametrize("failure", ["composite", "codeql", "codeql-cross-subpath", "missing-comment", "floating"])
@@ -42,11 +48,12 @@ def test_partial_bump_is_rejected_with_native_path_and_without_writes(actions: P
     text = re.sub(pattern, replacement, original, count=1)
     assert text != original
     path.write_bytes(text)
+    before = action_snapshot(actions)
     diagnostic = "reviewed release" if failure == "codeql-cross-subpath" else r".+"
     with pytest.raises(ValueError, match=diagnostic) as error:
         action_checks.check(actions, actions / ".github/action-updates.toml", INPUTS)
     assert str(path) in str(error.value)
-    assert path.read_bytes() == text
+    assert action_snapshot(actions) == before
 
 
 def test_checker_and_updater_share_scope_and_preview_arguments() -> None:

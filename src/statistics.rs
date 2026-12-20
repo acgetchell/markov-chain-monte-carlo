@@ -120,9 +120,10 @@ const fn check_stats(stats: &OnlineStats) -> Result<(), StatisticsError> {
 ///
 /// The accumulator retains the mean's rounding error so variance can
 /// resolve variation between nearby values even when the mean rounds to one
-/// of the samples. For tiny measurements it accumulates in power-of-two
-/// scaled units so standard deviations and standard errors can remain
-/// representable even when the variance rounds to zero.
+/// of the samples. Power-of-two scaling keeps tiny deviations representable
+/// when squared, even for block means with a large common offset. Standard
+/// deviations and standard errors can remain positive when the variance
+/// rounds to zero.
 ///
 /// # Examples
 ///
@@ -144,14 +145,16 @@ pub struct OnlineStats {
     mean: f64,
     mean_roundoff: f64,
     m2: f64,
-    scaled: bool,
+    mean_scaled: bool,
+    m2_scaled: bool,
 }
 
 impl OnlineStats {
-    // In these units even the smallest binary64 sample has a normal square.
-    // The cutoff leaves room for squared differences and a full usize count.
-    const MAGNIFICATION: f64 = f64::from_bits((1023 + 768) << 52);
-    const SMALL_SAMPLE_LIMIT: f64 = f64::from_bits((1023 - 384) << 52);
+    // One factor protects small mean differences through division.
+    // A second protects tiny differences when forming their squares.
+    const SCALE: f64 = f64::from_bits((1023 + 384) << 52);
+    const DEVIATION_SCALE: f64 = Self::SCALE * Self::SCALE;
+    const SMALL_SAMPLE_LIMIT: f64 = 1.0 / Self::SCALE;
 
     /// Create an empty accumulator.
     ///
@@ -167,7 +170,8 @@ impl OnlineStats {
             mean: 0.0,
             mean_roundoff: 0.0,
             m2: 0.0,
-            scaled: false,
+            mean_scaled: false,
+            m2_scaled: false,
         }
     }
 
@@ -216,33 +220,60 @@ impl OnlineStats {
             .count
             .checked_add(1)
             .ok_or(StatisticsError::CountOverflow)?;
-        let mut sample = sample.into_inner();
+        let value = sample.into_inner();
+        let small = value.abs() <= Self::SMALL_SAMPLE_LIMIT;
         if self.count == 1 {
-            self.scaled = sample.abs() <= Self::SMALL_SAMPLE_LIMIT;
+            self.mean_scaled = small;
+            self.m2_scaled = small;
+            self.mean = if small { value * Self::SCALE } else { value };
+            return Ok(());
         }
-        if self.scaled {
-            if sample.abs() <= Self::SMALL_SAMPLE_LIMIT {
-                sample *= Self::MAGNIFICATION;
-            } else {
-                self.mean /= Self::MAGNIFICATION;
-                self.mean_roundoff /= Self::MAGNIFICATION;
-                self.m2 = self.m2 / Self::MAGNIFICATION / Self::MAGNIFICATION;
-                self.scaled = false;
-            }
+        if self.mean_scaled && !small {
+            self.mean /= Self::SCALE;
+            self.mean_roundoff /= Self::SCALE;
+            self.mean_scaled = false;
         }
-        // Subtract the high part first so a sub-ulp correction survives.
+        let sample = if self.mean_scaled {
+            value * Self::SCALE
+        } else {
+            value
+        };
         let delta = (sample - self.mean) - self.mean_roundoff;
         let increment = delta / count_as_f64(self.count) + self.mean_roundoff;
         (self.mean, self.mean_roundoff) = sum_with_roundoff(self.mean, increment);
         let delta_after = (sample - self.mean) - self.mean_roundoff;
-        self.m2 = delta.mul_add(delta_after, self.m2);
+        self.accumulate_deviations(delta, delta_after);
         Ok(())
     }
 
-    /// Convert a first-order result from the accumulator's units to sample units.
+    fn accumulate_deviations(&mut self, before: f64, after: f64) {
+        if self.m2_scaled {
+            // In mean units, a deviation of 1 represents 2^-384. At most
+            // 2^64 products of magnitude 2^768 fit comfortably in binary64.
+            if self.mean_scaled && before.abs().max(after.abs()) <= 1.0 {
+                self.m2 = (before * Self::SCALE).mul_add(after * Self::SCALE, self.m2);
+                return;
+            }
+            self.m2 = self.m2 / Self::DEVIATION_SCALE / Self::DEVIATION_SCALE;
+            self.m2_scaled = false;
+        }
+        self.m2 = self
+            .unscale_mean(before)
+            .mul_add(self.unscale_mean(after), self.m2);
+    }
+
+    fn unscale_mean(&self, value: f64) -> f64 {
+        if self.mean_scaled {
+            value / Self::SCALE
+        } else {
+            value
+        }
+    }
+
+    /// Convert a first-order spread from the variance accumulator to sample units.
     fn in_sample_units(&self, value: f64) -> f64 {
-        if self.scaled {
-            value / Self::MAGNIFICATION
+        if self.m2_scaled {
+            value / Self::DEVIATION_SCALE
         } else {
             value
         }
@@ -378,7 +409,7 @@ impl OnlineStats {
     /// ```
     #[must_use]
     pub fn mean(&self) -> Option<f64> {
-        (self.count > 0).then(|| self.in_sample_units(self.mean))
+        (self.count > 0).then(|| self.unscale_mean(self.mean))
     }
 
     /// Population variance, using `n` in the denominator.
@@ -590,11 +621,81 @@ impl BinningEstimate {
     }
 }
 
+/// A nonoverlapping floating-point expansion, in original sample units.
+/// The two largest components stay inline. Smaller terms survive until
+/// subtraction even when several widely separated offsets cancel. The
+/// binary64 exponent range bounds the number of nonzero components.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct BlockSum {
+    high: f64,
+    low: f64,
+    tail: Vec<f64>,
+}
+
+impl BlockSum {
+    fn terms(&self) -> impl Iterator<Item = f64> + '_ {
+        self.tail.iter().copied().chain([self.low, self.high])
+    }
+
+    // Grow the expansion from smallest to largest. Every addition passes
+    // the rounded sum upward and retains its exact nonzero remainder.
+    fn add(&mut self, mut value: f64) {
+        if value == 0.0 {
+            return;
+        }
+        self.tail.retain_mut(|term| {
+            (value, *term) = sum_with_roundoff(value, *term);
+            *term != 0.0
+        });
+        let (carry, error) = sum_with_roundoff(value, self.low);
+        if error != 0.0 {
+            self.tail.push(error);
+        }
+        (self.high, self.low) = sum_with_roundoff(carry, self.high);
+        if self.high == 0.0 {
+            self.high = self.tail.pop().unwrap_or_default();
+        }
+        if self.low == 0.0 {
+            self.low = self.tail.pop().unwrap_or_default();
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        for term in other.terms() {
+            self.add(term);
+        }
+    }
+
+    /// Return n times this block's sum minus the sum of the n earlier
+    /// blocks. Each count chunk is exactly representable as binary64.
+    fn difference(&self, n: usize, total: &Self) -> f64 {
+        let mut diff = Self::default();
+        // Split counts before conversion so counts above 2^53 also work.
+        let upper = n & !0x03ff_ffff;
+        for count in [n - upper, upper] {
+            if count == 0 {
+                continue;
+            }
+            let factor = count_as_f64(count);
+            for term in self.terms() {
+                let product = term * factor;
+                diff.add(term.mul_add(factor, -product));
+                diff.add(product);
+            }
+        }
+        for term in total.terms() {
+            diff.add(-term);
+        }
+        diff.terms().sum()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct BinningLevel {
     block_size: usize,
     stats: OnlineStats,
-    pending: Option<FiniteSample>,
+    pending: Option<BlockSum>,
+    total: BlockSum,
 }
 
 impl BinningLevel {
@@ -602,11 +703,12 @@ impl BinningLevel {
     ///
     /// The binning hierarchy grows lazily, so this is called only when a sample
     /// first reaches a previously unused block size.
-    const fn new(block_size: usize) -> Self {
+    fn new(block_size: usize) -> Self {
         Self {
             block_size,
             stats: OnlineStats::new(),
             pending: None,
+            total: BlockSum::default(),
         }
     }
 
@@ -626,20 +728,61 @@ impl BinningLevel {
         })
     }
 
-    /// Apply one validated per-level update during staged accumulation.
-    ///
-    /// Returns a coarser block mean only when this level pairs the incoming block
-    /// with an existing pending block.
-    fn push_block_mean(
-        &mut self,
-        block_mean: FiniteSample,
-    ) -> Result<Option<FiniteSample>, StatisticsError> {
-        self.stats.push_sample(block_mean)?;
-        check_stats(&self.stats)?;
-        if let Some(previous) = self.pending.take() {
-            FiniteSample::new(block_mean.into_inner().midpoint(previous.into_inner())).map(Some)
+    /// Compute both Welford deviations from the same difference of sums.
+    /// For block sum X, block size b and previous total S from n blocks,
+    /// these are (nX-S)/(bn) and (nX-S)/(b(n+1)), respectively. Never
+    /// subtract a rounded midpoint from one of two almost equal means.
+    fn record_block(&mut self, block: &BlockSum) -> Result<(), StatisticsError> {
+        let previous = self.stats.count;
+        let count = previous
+            .checked_add(1)
+            .ok_or(StatisticsError::CountOverflow)?;
+        let scale = OnlineStats::SCALE / count_as_f64(self.block_size);
+        let mean_changed = if previous == 0 {
+            self.stats.mean_scaled = true;
+            self.stats.m2_scaled = true;
+            true
         } else {
-            self.pending = Some(block_mean);
+            let difference = block.difference(previous, &self.total) * scale;
+            self.stats.accumulate_deviations(
+                difference / count_as_f64(previous),
+                difference / count_as_f64(count),
+            );
+            difference != 0.0
+        };
+        self.total.merge(block);
+        // Recomputing an unchanged mean can introduce a rounding error
+        // when a repeated block's sum is multiplied by an odd count.
+        if mean_changed {
+            self.stats.mean = self.total.terms().sum::<f64>() * scale / count_as_f64(count);
+        }
+        self.stats.count = count;
+        Ok(())
+    }
+
+    fn push_block(
+        &mut self,
+        block: BlockSum,
+        sample: FiniteSample,
+    ) -> Result<Option<BlockSum>, StatisticsError> {
+        // Above 2^576 even one ulp of variation would overflow the raw
+        // variance accumulator. The raw level checks this first. Propagate
+        // such constant samples directly, including f64::MAX. Otherwise
+        // even 2^64 terms fit in the unscaled sums and integer products.
+        let constant_only = sample.into_inner().abs() > f64::from_bits((1023 + 576) << 52);
+        if self.block_size == 1 || constant_only {
+            self.stats.push_sample(sample)?;
+        } else {
+            self.record_block(&block)?;
+        }
+        check_stats(&self.stats)?;
+        if let Some(mut previous) = self.pending.take() {
+            if !constant_only {
+                previous.merge(&block);
+            }
+            Ok(Some(previous))
+        } else {
+            self.pending = Some(block);
             Ok(None)
         }
     }
@@ -651,7 +794,8 @@ impl BinningLevel {
 /// level with block size 1 matches the naive standard error.  Coarser levels
 /// estimate the error after progressively averaging nearby correlated samples;
 /// once the estimates plateau, that value is the usual binning estimate for the
-/// standard error of an MCMC mean.
+/// standard error of an MCMC mean. See the blocking method of
+/// [Flyvbjerg and Petersen (1989)](https://doi.org/10.1063/1.457480).
 ///
 /// Measurements enter through [`try_push`](Self::try_push),
 /// [`try_extend`](Self::try_extend), or [`try_from_iter`](Self::try_from_iter)
@@ -965,7 +1109,10 @@ impl BinningAnalysis {
     fn stage_push(&mut self, sample: FiniteSample) -> Result<(), StatisticsError> {
         self.staged_levels.clear();
         let mut level_index = 0;
-        let mut block_mean = sample;
+        let mut block = BlockSum {
+            high: sample.into_inner(),
+            ..BlockSum::default()
+        };
 
         loop {
             let mut level = self
@@ -973,7 +1120,7 @@ impl BinningAnalysis {
                 .get(level_index)
                 .cloned()
                 .unwrap_or_else(|| self.new_staged_level());
-            let next_block_mean = match level.push_block_mean(block_mean) {
+            let next_block = match level.push_block(block, sample) {
                 Ok(next_block_mean) => next_block_mean,
                 Err(err) => {
                     self.staged_levels.clear();
@@ -982,8 +1129,8 @@ impl BinningAnalysis {
             };
             self.staged_levels.push(level);
 
-            if let Some(mean) = next_block_mean {
-                block_mean = mean;
+            if let Some(sum) = next_block {
+                block = sum;
                 level_index += 1;
             } else {
                 break;
@@ -1148,6 +1295,31 @@ mod tests {
     }
 
     #[test]
+    fn completed_blocks_preserve_half_ulp_differences() {
+        let base = 2.0_f64.powi(53);
+        for offsets in [[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0]] {
+            let reference = BinningAnalysis::try_from_iter(offsets).unwrap();
+            let shifted = BinningAnalysis::try_from_iter(offsets.map(|x| x + base)).unwrap();
+            // The size-two block means differ by one, even when both round to base.
+            let pair = shifted.estimates().nth(1).unwrap();
+            assert_eq!(pair.sample_variance(), Some(0.5));
+            assert_eq!(pair.standard_error(), Some(0.5));
+            assert_eq!(shifted.standard_error(), Some(0.5));
+            for bins in [&shifted, &reference] {
+                assert!(
+                    bins.estimates()
+                        .map(|level| level.block_size())
+                        .eq([1, 2, 4])
+                );
+            }
+            for (actual, expected) in shifted.estimates().zip(reference.estimates()) {
+                assert_eq!(actual.sample_variance(), expected.sample_variance());
+                assert_eq!(actual.standard_error(), expected.standard_error());
+            }
+        }
+    }
+
+    #[test]
     fn online_variance_resolves_adjacent_samples_in_either_order() {
         let low = 1.0_f64;
         let high = low.next_up();
@@ -1304,6 +1476,167 @@ mod tests {
             OnlineStats::try_from_iter([1.0, f64::NAN, 3.0]),
             Err(StatisticsError::NanSample)
         );
+    }
+
+    #[test]
+    fn binning_preserves_subnormal_block_differences() {
+        // In units of the least positive subnormal, the two block means
+        // are (0.75, 2.75) or (3, 5). For two blocks SE = |a - b| / 2.
+        for units in [
+            &[0, 0, 0, 3, 2, 3, 3, 3][..],
+            &[1, 2, 3, 4, 3, 4, 3, 4, 5, 5, 5, 5, 5, 5, 5, 5],
+        ] {
+            for sign in [-1.0, 1.0] {
+                let bins = BinningAnalysis::try_from_iter(
+                    units.iter().map(|&bits| sign * f64::from_bits(bits)),
+                )
+                .unwrap();
+                let estimate = bins.coarsest_estimate().unwrap();
+                assert_eq!(estimate.block_size(), units.len() / 2);
+                assert_eq!(estimate.standard_error().unwrap().to_bits(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn binning_preserves_tiny_deviations_around_a_common_offset() {
+        // The two size-two means are offset/2 ± t/2. Their standard error
+        // is exactly t/2 even though the variance is too small for f64.
+        let t = 2.0_f64.powi(-600);
+        for offset in [0.0, 2.0, -2.0, 2.0_f64.powi(500)] {
+            let bins = BinningAnalysis::try_from_iter([offset, t, offset, -t]).unwrap();
+            let estimate = bins.coarsest_estimate().unwrap();
+            assert_eq!(estimate.block_size(), 2);
+            assert_eq!(estimate.mean().to_bits(), (offset * 0.5).to_bits());
+            assert_eq!(estimate.sample_variance(), Some(0.0));
+            assert_eq!(estimate.standard_error(), Some(t * 0.5));
+        }
+    }
+
+    #[test]
+    fn repeated_blocks_preserve_their_mean_for_non_power_of_two_counts() {
+        let bins = BinningAnalysis::try_from_iter([0.7; 6]).unwrap();
+        let pairs = bins.coarsest_estimate().unwrap();
+        assert_eq!(pairs.block_size(), 2);
+        assert_eq!(pairs.block_count(), 3);
+        assert_eq!(pairs.mean().to_bits(), 0.7_f64.to_bits());
+        assert_eq!(pairs.sample_variance(), Some(0.0));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn block_difference_retains_count_bits_above_binary64_precision() {
+        let block = BlockSum {
+            high: 1.0,
+            ..BlockSum::default()
+        };
+        let total = BlockSum {
+            high: 2.0_f64.powi(53),
+            ..BlockSum::default()
+        };
+        let difference = block.difference((1_usize << 53) + 1, &total);
+        assert_eq!(difference.to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    fn multiple_blocks_preserve_variation_below_several_common_offsets() {
+        let [a, b, c, d] = [224, 160, 96, 40].map(|e| 2.0_f64.powi(e));
+        let samples = [1.0, -1.0, 1.0, -1.0]
+            .into_iter()
+            .flat_map(|x| [a, b, c, d, x, 0.0, 0.0, 0.0]);
+        let bins = BinningAnalysis::try_from_iter(samples).unwrap();
+        let estimate = bins.estimates().find(|e| e.block_size() == 8).unwrap();
+        assert_eq!(estimate.block_count(), 4);
+        // Four residuals of ±1/8 contribute 4/64 to the sum of squares.
+        let variance = 4.0 / (64.0 * 3.0);
+        assert_relative_eq!(estimate.sample_variance().unwrap(), variance);
+        assert_relative_eq!(estimate.standard_error().unwrap(), (variance / 4.0).sqrt());
+    }
+
+    #[test]
+    fn adjacent_block_residues_have_order_independent_variance() {
+        let h = 2.0_f64.powi(112);
+        let m = 2.0_f64.powi(56);
+        // The two means differ by 8, but their midpoint is not representable
+        // even as a high part plus a single binary64 remainder.
+        for (a, b) in [(m, m.next_up()), (m.next_up(), m)] {
+            let bins = BinningAnalysis::try_from_iter([h, a, h, b]).unwrap();
+            let estimate = bins.coarsest_estimate().unwrap();
+            assert_eq!(estimate.block_size(), 2);
+            assert_eq!(estimate.sample_variance(), Some(32.0));
+            assert_eq!(estimate.standard_error(), Some(4.0));
+        }
+    }
+
+    #[test]
+    fn block_comparison_preserves_separated_terms_until_subtraction() {
+        let h = 2.0_f64.powi(112);
+        let m = 2.0_f64.powi(56);
+        for sign in [-1.0, 1.0] {
+            // Each block contains H and M. Only the unit term changes.
+            let samples = [h, sign, m, 0.0, h, -sign, m, 0.0];
+            let bins = BinningAnalysis::try_from_iter(samples).unwrap();
+            let estimate = bins.coarsest_estimate().unwrap();
+            assert_eq!(estimate.block_size(), 4);
+            assert_eq!(estimate.sample_variance(), Some(0.125));
+            assert_eq!(estimate.standard_error(), Some(0.25));
+        }
+    }
+
+    #[test]
+    fn binning_keeps_the_low_sum_residue_when_high_parts_cancel() {
+        // Both size-four means round to m/4. Their exact values differ
+        // by 1/2, hence the sample variance is (1/2)^2 / 2 and SE is 1/4.
+        let h = 2.0_f64.powi(112);
+        let m = 2.0_f64.powi(56);
+        let draws = [h, 1.0, -h, m, h, -1.0, -h, m];
+        for samples in [draws, draws.map(|x| -x), [m, -h, 1.0, h, m, -h, -1.0, h]] {
+            let bins = BinningAnalysis::try_from_iter(samples).unwrap();
+            let estimate = bins.coarsest_estimate().unwrap();
+            assert_eq!(estimate.block_size(), 4);
+            assert_eq!(estimate.block_count(), 2);
+            assert_eq!(estimate.sample_variance(), Some(0.125));
+            assert_eq!(estimate.standard_error(), Some(0.25));
+        }
+    }
+
+    #[test]
+    fn binning_keeps_subnormal_remainders_through_cancellation() {
+        // The two size-four means are ±3u/4. Their standard error rounds to u.
+        let u = f64::from_bits(1);
+        for sign in [-1.0, 1.0] {
+            let values = [2.0, u, -2.0, 2.0 * u, -2.0, -u, 2.0, -2.0 * u].map(|x| sign * x);
+            let mut bins = BinningAnalysis::try_from_iter(values[..3].iter().copied()).unwrap();
+            let before = bins.clone();
+            assert!(bins.try_push(f64::MAX).is_err());
+            assert_eq!(bins, before);
+            bins.try_extend(values[3..].iter().copied()).unwrap();
+            assert_eq!(bins, BinningAnalysis::try_from_iter(values).unwrap());
+            let estimate = bins.coarsest_estimate().unwrap();
+            assert_eq!(estimate.block_size(), 4);
+            assert_eq!(estimate.standard_error(), Some(u));
+        }
+    }
+
+    #[test]
+    fn binning_aligns_mixed_scales_in_either_order() {
+        let tiny = f64::from_bits(1);
+        for samples in [
+            [tiny, tiny, 2.0, 2.0],
+            [2.0, 2.0, tiny, tiny],
+            [tiny, 2.0, 2.0, tiny],
+        ] {
+            let bins = BinningAnalysis::try_from_iter(samples).unwrap();
+            for estimate in bins.estimates() {
+                assert_eq!(estimate.mean().to_bits(), 1.0_f64.to_bits());
+            }
+            let expected = if samples[0].to_bits() == samples[1].to_bits() {
+                1.0_f64
+            } else {
+                0.0
+            };
+            assert_eq!(bins.standard_error().unwrap().to_bits(), expected.to_bits());
+        }
     }
 
     #[test]

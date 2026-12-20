@@ -11,7 +11,7 @@
 use std::{error::Error, fmt};
 
 use crate::{
-    numerics::{compensated_sum, count_as_f64, inverse_normal_lower_tail},
+    numerics::{CompensatedSum, compensated_sum, count_as_f64, inverse_normal_lower_tail},
     ranks::{max_ranked_samples, rank_transform},
 };
 
@@ -90,11 +90,12 @@ pub enum SplitRhatError {
     /// the original draws remain valid. [`CombinedRhat::folded`] preserves this
     /// error while [`CombinedRhat::value`] returns `None`.
     UnresolvedFolding,
-    /// Rank normalization would pool more than `2^50` retained draws, or the
-    /// pooled original or retained count overflows `usize`. The precision bound keeps average ranks and the
+    /// The shared diagnostic workspace would exceed `2^50` retained draws, or the
+    /// pooled original or retained workspace would exceed the platform allocation limit.
+    /// The precision bound keeps average ranks and the
     /// fractional offsets in the normal-score transform exactly representable.
     ///
-    /// The rank-based estimators return this variant;
+    /// Rank-based estimators, multi-chain ESS and MCSE share this check.
     /// [`SplitRhat::estimate`] does not rank observations.
     #[non_exhaustive]
     TooManyRankedSamples {
@@ -102,7 +103,7 @@ pub enum SplitRhatError {
         chain_count: usize,
         /// Retained draws per half; each original chain contributes two halves.
         samples_per_split_chain: usize,
-        /// Maximum pooled retained count: the smaller of `2^50` and `usize::MAX`.
+        /// Maximum pooled retained count: the smaller of `2^50` and the indexed workspace capacity.
         max_retained_samples: usize,
     },
 }
@@ -111,10 +112,7 @@ impl fmt::Display for SplitRhatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InsufficientChains { count } => {
-                write!(
-                    f,
-                    "split R-hat needs at least two original chains, got {count}"
-                )
+                write!(f, "at least two original chains are required, got {count}")
             }
             Self::InsufficientSamples { chain_index, count } => {
                 write!(
@@ -157,7 +155,7 @@ impl fmt::Display for SplitRhatError {
                 max_retained_samples,
             } => write!(
                 f,
-                "rank normalization of {chain_count} chains with {samples_per_split_chain} samples per half exceeds the limit of {max_retained_samples} retained draws or overflows an original or retained pooled sample count"
+                "pooling {chain_count} chains with {samples_per_split_chain} samples per half exceeds the limit of {max_retained_samples} retained draws or overflows an original or retained pooled sample count"
             ),
         }
     }
@@ -249,7 +247,7 @@ impl SplitRhat {
     /// These minimum counts make the formula defined, not statistically reliable.
     /// The returned summary is independent of the input buffers, which are unchanged.
     ///
-    /// Time is `O(chains * samples)` and auxiliary memory is `O(chains)`.
+    /// Time is `O(chains * samples)` and auxiliary memory is `O(1)`.
     /// Common shifted scaling and compensated sums avoid overflow; centering
     /// within each half preserves small local variation at large offsets.
     /// Extremely different scales can still underflow within-half variances.
@@ -319,8 +317,15 @@ impl SplitRhat {
             .map(|&value| difference(value, origin).abs())
             .fold(0.0_f64, f64::max);
         let n = count_as_f64(half_length);
-        let mut moments = Vec::with_capacity(2 * input.chains.len());
-        for (index, half) in halves.enumerate() {
+        // Revisit borrowed halves for the between-chain sum. Even when the
+        // chain references fit, two pairs of f64 per chain may exceed isize::MAX.
+        let centered_mean = |half: &[f64]| {
+            let anchor = half[0];
+            compensated_sum(half.iter().map(|&x| difference(x, anchor) / scale)) / n
+        };
+        let mut means = CompensatedSum::default();
+        let mut variances = CompensatedSum::default();
+        for (index, half) in halves.clone().enumerate() {
             let anchor = half[0];
             #[expect(
                 clippy::float_cmp,
@@ -333,10 +338,9 @@ impl SplitRhat {
                     half: index % 2,
                 });
             }
-            let delta = |value| difference(value, anchor) / scale;
-            let mean_delta = compensated_sum(half.iter().map(|&value| delta(value))) / n;
+            let mean_delta = centered_mean(half);
             let variance = compensated_sum(half.iter().map(|&value| {
-                let residual = delta(value) - mean_delta;
+                let residual = difference(value, anchor) / scale - mean_delta;
                 residual * residual
             })) / (n - 1.0);
             if !variance.is_finite() || variance <= 0.0 {
@@ -345,16 +349,16 @@ impl SplitRhat {
                     half: index % 2,
                 });
             }
-            moments.push((difference(anchor, origin) / scale + mean_delta, variance));
+            means.add(difference(anchor, origin) / scale + mean_delta);
+            variances.add(variance);
         }
-        let m = count_as_f64(moments.len());
-        let mean = compensated_sum(moments.iter().map(|&(mean, _)| mean)) / m;
-        let between_over_n = compensated_sum(
-            moments
-                .iter()
-                .map(|&(half_mean, _)| (half_mean - mean).powi(2)),
-        ) / (m - 1.0);
-        let within = compensated_sum(moments.into_iter().map(|(_, variance)| variance)) / m;
+        let m = 2.0 * count_as_f64(input.chains.len());
+        let mean = means.total() / m;
+        let between_over_n = compensated_sum(halves.map(|half| {
+            let half_mean = difference(half[0], origin) / scale + centered_mean(half);
+            (half_mean - mean).powi(2)
+        })) / (m - 1.0);
+        let within = variances.total() / m;
         // Taking square roots before division avoids overflowing B/W when
         // R-hat itself is still representable.
         let estimate = ((n - 1.0) / n).mul_add(within, between_over_n).sqrt() / within.sqrt();
@@ -470,8 +474,8 @@ impl RankNormalizedSplitRhat {
     ///
     /// Checks original chain count, lengths, then finiteness in the same order
     /// as [`SplitRhat::estimate`]. Next, [`SplitRhatError::TooManyRankedSamples`]
-    /// rejects pooled retained counts above `2^50`, or pooled original or retained
-    /// counts overflowing `usize`, before allocation. Its fields preserve the chain count, retained half length,
+    /// rejects pooled retained counts above `2^50`, or unrepresentable pooled
+    /// buffer layouts before allocation. Its fields preserve the chain count, retained half length,
     /// and effective limit even when the pooled count cannot fit in `usize`.
     ///
     /// Moment errors from [`SplitRhat::estimate`] retain the original chain and
@@ -589,7 +593,7 @@ impl FoldedRankNormalizedSplitRhat {
     /// - [`SplitRhatError::UnequalLengths`]: a chain differs in length from the first.
     /// - [`SplitRhatError::NonFiniteSample`]: any original draw is NaN or infinite.
     /// - [`SplitRhatError::TooManyRankedSamples`]: the retained rank count exceeds
-    ///   `2^50`, or the pooled original or retained count overflows `usize`.
+    ///   `2^50`, or an original or retained buffer exceeds the platform limit.
     ///
     /// After these checks, [`SplitRhatError::UnresolvedFolding`] rejects inexact
     /// halving of any original draw or the median when avoiding deviation overflow.
@@ -706,7 +710,7 @@ impl CombinedRhat {
     /// [`SplitRhatError::UnequalLengths`] for unequal lengths, or
     /// [`SplitRhatError::NonFiniteSample`] for any NaN or infinite original draw.
     /// [`SplitRhatError::TooManyRankedSamples`] rejects retained counts above `2^50`
-    /// or pooled original or retained counts overflowing `usize`.
+    /// or original or retained buffers exceeding the platform limit.
     /// Checks follow the order documented on [`RankNormalizedSplitRhat::estimate`].
     ///
     /// Valid inputs produce `Ok(report)` even when a component is unavailable.
@@ -951,8 +955,8 @@ impl<'a> SplitRhatInput<'a> {
     /// Preserve pooled rank storage and precision evidence before any allocation.
     ///
     /// Accept the input only if ranks and their fractional offsets fit
-    /// the `2^50` precision bound and both original and retained pooled lengths
-    /// fit `usize`. The original-count guard also protects the folding median's
+    /// the `2^50` precision bound and both original and retained pooled buffers
+    /// fit the platform allocation limit. The original-count guard also protects the folding median's
     /// unsplit pool. This shared check keeps standalone components and combined
     /// reports consistent about count failures before component estimation begins.
     pub(super) fn ranked(self) -> Result<RankedRhatInput<'a>, SplitRhatError> {
@@ -967,7 +971,7 @@ impl<'a> SplitRhatInput<'a> {
                 self.chains
                     .len()
                     .checked_mul(self.samples_per_chain)
-                    .is_some()
+                    .is_some_and(|count| std::alloc::Layout::array::<f64>(count).is_ok())
             })
             .ok_or(SplitRhatError::TooManyRankedSamples {
                 chain_count: self.chains.len(),
@@ -1047,11 +1051,11 @@ mod tests {
         assert_eq!(samples_per_split_chain, usize::MAX / 2);
         assert_eq!(
             max_retained_samples as u128,
-            (usize::MAX as u128).min(1_u128 << 50)
+            (isize::MAX as u128 / size_of::<(usize, f64)>() as u128).min(1_u128 << 50)
         );
         let message = error.to_string();
         for detail in [
-            "2 chains".to_owned(),
+            "pooling 2 chains".to_owned(),
             format!("{} samples per half", usize::MAX / 2),
             format!("{max_retained_samples} retained draws"),
             "overflows an original or retained pooled sample count".to_owned(),

@@ -20,7 +20,8 @@
 //! fixed in this source; there is no command-line configuration interface.
 //! Each run replaces the example's CSV and JSON files under `target/`, relative
 //! to the working directory. Console output summarizes progress and results;
-//! downstream analysis should consume the CSV and JSON artifacts.
+//! consume the CSV and JSON artifacts only after a successful exit. Rerun the
+//! full example after a failure because files are replaced one at a time.
 
 use std::error::Error;
 use std::fmt;
@@ -165,6 +166,70 @@ impl From<io::Error> for ExampleError {
 impl From<JsonError> for ExampleError {
     fn from(err: JsonError) -> Self {
         Self::Json(err)
+    }
+}
+
+/// Attach the destination even when a buffered write fails only at flush.
+#[derive(Debug)]
+struct OutputError {
+    path: &'static str,
+    operation: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for OutputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not {} {}: {}",
+            self.operation, self.path, self.source
+        )
+    }
+}
+
+impl Error for OutputError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+struct Output<W> {
+    path: &'static str,
+    writer: W,
+}
+
+fn output_error(path: &'static str, operation: &'static str, source: io::Error) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        OutputError {
+            path,
+            operation,
+            source,
+        },
+    )
+}
+
+impl Output<BufWriter<File>> {
+    fn create(path: &'static str) -> io::Result<Self> {
+        let file = File::create(path).map_err(|err| output_error(path, "create", err))?;
+        Ok(Self {
+            path,
+            writer: BufWriter::new(file),
+        })
+    }
+}
+
+impl<W: Write> Write for Output<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer
+            .write(bytes)
+            .map_err(|err| output_error(self.path, "write", err))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer
+            .flush()
+            .map_err(|err| output_error(self.path, "flush", err))
     }
 }
 
@@ -348,7 +413,7 @@ fn main() -> Result<(), ExampleError> {
     let (trace, timings) = sample_chains(&target)?;
     fs::create_dir_all("target")?;
     let trace_path = "target/ising_1d_trace.csv";
-    let mut trace_csv = BufWriter::new(File::create(trace_path)?);
+    let mut trace_csv = Output::create(trace_path)?;
     trace.write_csv(&mut trace_csv)?;
     // Flush explicitly: dropping a buffered writer cannot report I/O errors.
     trace_csv.flush()?;
@@ -365,7 +430,7 @@ fn main() -> Result<(), ExampleError> {
         "rhat": rhat_diagnostics(&trace, &chain_ids)?,
         "multi_chain": precision_diagnostics(&trace, &chain_ids)?,
     });
-    let mut diagnostics_file = BufWriter::new(File::create("target/ising_1d_diagnostics.json")?);
+    let mut diagnostics_file = Output::create("target/ising_1d_diagnostics.json")?;
     serde_json::to_writer_pretty(&mut diagnostics_file, &diagnostics)?;
     writeln!(diagnostics_file)?;
     diagnostics_file.flush()?;
@@ -379,7 +444,7 @@ fn main() -> Result<(), ExampleError> {
         beta: 2.0,
     };
     let (cold_trace, cold_timings) = sample_chains(&cold_target)?;
-    let mut cold_csv = BufWriter::new(File::create("target/ising_1d_cold_trace.csv")?);
+    let mut cold_csv = Output::create("target/ising_1d_cold_trace.csv")?;
     cold_trace.write_csv(&mut cold_csv)?;
     cold_csv.flush()?;
     diagnostics::export(&[
@@ -523,12 +588,13 @@ fn write_scalar_diagnostics(
     // Analyze production rows, retaining rejections and no-proposal self-loops.
     // The notebook independently calculates these diagnostics from the trace;
     // these companion CSVs also let downstream tools consume Rust results.
-    let mut acf_csv = BufWriter::new(File::create("target/ising_1d_acf.csv")?);
-    let mut time_csv = BufWriter::new(File::create("target/ising_1d_autocorrelation_time.csv")?);
+    let mut acf_csv = Output::create("target/ising_1d_acf.csv")?;
+    let mut time_csv = Output::create("target/ising_1d_autocorrelation_time.csv")?;
     writeln!(acf_csv, "chain_id,observable,lag,acf")?;
     writeln!(time_csv, "chain_id,observable,samples,tau,window")?;
     let mut chain_diagnostics = Vec::new();
     for &(chain_id, elapsed) in timings {
+        println!("Diagnostics for chain {chain_id}");
         let mut observables = Vec::new();
         for name in trace.observable_names() {
             let values: Vec<_> = trace.observable_values(chain_id, name)?.copied().collect();
@@ -643,4 +709,43 @@ fn rhat_diagnostics(trace: &Trace, chain_ids: &[ChainId]) -> Result<Vec<Value>, 
         reports.push(result);
     }
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FlushFailure;
+
+    impl Write for FlushFailure {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::StorageFull, "fixture full"))
+        }
+    }
+
+    #[test]
+    fn flush_error_identifies_the_output_and_preserves_the_cause() -> Result<(), &'static str> {
+        let mut output = Output {
+            path: "target/ising_1d_acf.csv",
+            writer: FlushFailure,
+        };
+        let Err(error) = output.flush() else {
+            return Err("flush unexpectedly succeeded");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            error.to_string(),
+            "could not flush target/ising_1d_acf.csv: fixture full"
+        );
+        let cause = error
+            .get_ref()
+            .and_then(Error::source)
+            .and_then(|source| source.downcast_ref::<io::Error>());
+        assert_eq!(cause.map(io::Error::kind), Some(io::ErrorKind::StorageFull));
+        Ok(())
+    }
 }

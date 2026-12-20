@@ -14,7 +14,7 @@ import math
 import platform
 import sys
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +56,8 @@ CASE_NAMES = (
 )
 
 QUANTILES = (("q05", 0.05), ("q50", 0.5), ("q95", 0.95))
+
+METRICS = {"mean_ess", "bulk_ess", "tail_ess", "mean_mcse"} | {f"{label}_{suffix}" for label, _ in QUANTILES for suffix in ("ess", "mcse", "value")}
 
 type Draws = list[list[float]] | tuple[tuple[float, ...], ...]
 
@@ -108,7 +110,7 @@ def parse_fixture(fixture: object) -> tuple[_EssCase, ...]:
                 message = f"{name}: expected equal chains of at least four draws"
                 raise ValueError(message)
             draws.append(tuple(finite_number(value, f"{name} draw") for value in chain))
-        if not isinstance(expected, dict) or any(not isinstance(key, str) for key in expected):
+        if not isinstance(expected, dict) or expected.keys() != METRICS:
             message = f"{name}: reference metric inventory changed"
             raise ValueError(message)
         values = tuple((key, None if value is None else finite_number(value, f"{name} {key}")) for key, value in expected.items())
@@ -214,6 +216,9 @@ def verify_fixture(fixture: object) -> None:
 
 def main() -> None:
     """Verify exact environment pins, then emit or check every reference quantity."""
+    if sys.argv[1:] not in ([], ["--emit"]):
+        message = "Use no arguments or --emit"
+        raise ValueError(message)
     pins = {"arviz": REFERENCE["version"], "numpy": REFERENCE["numpy_version"], "scipy": REFERENCE["scipy_version"]}
     if platform.python_version() != REFERENCE["python_version"] or any(version(package) != pin for package, pin in pins.items()):
         message = "ESS fixtures require Python 3.13.7, ArviZ 0.22.0, NumPy 2.2.6, SciPy 1.16.2"
@@ -224,13 +229,25 @@ def main() -> None:
             expected = references(chains)
             cases.append({"name": name, "chains": chains, "reference": expected, "unavailable": unavailable(chains, expected)})
         fixture = {"reference": REFERENCE, "cases": cases}
-        sys.stdout.write(json.dumps(fixture, indent=2, allow_nan=False) + "\n")
+        sys.stdout.buffer.write((json.dumps(fixture, indent=2, allow_nan=False) + "\n").encode("utf-8"))
         return
-    if sys.argv[1:]:
-        message = "Only --emit is supported"
-        raise ValueError(message)
-    verify_fixture(json.loads(Path(__file__).with_name("ess.json").read_bytes()))
+    path = Path(__file__).with_name("ess.json")
+    try:
+        verify_fixture(json.loads(path.read_bytes()))
+    except (TypeError, ValueError) as error:
+        message = f"{path}: {error}"
+        raise ValueError(message) from error
+
+
+def cli() -> int:
+    """Report usage, missing metadata, version mismatches and retained input errors."""
+    try:
+        main()
+    except (OSError, PackageNotFoundError, ValueError) as error:
+        sys.stderr.write(f"generate_ess.py: {error}\n")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(cli())

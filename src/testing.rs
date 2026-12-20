@@ -449,7 +449,7 @@ impl<E: fmt::Display> fmt::Display for DetailedBalanceError<E> {
                 direction: Some(direction),
             } => write!(
                 f,
-                "{direction} acceptance log probability exceeds numerical resolution"
+                "{direction} log-weight calculation exceeds numerical resolution"
             ),
             Self::NumericalResolution { direction: None } => write!(
                 f,
@@ -482,7 +482,7 @@ impl<E: fmt::Display> fmt::Display for DetailedBalanceError<E> {
                 ..
             } => write!(
                 f,
-                "detailed-balance residual {residual} exceeds tolerance {tolerance}"
+                "detailed-balance residual {residual} is outside tolerance ±{tolerance}"
             ),
         }
     }
@@ -1092,7 +1092,7 @@ where
     R: Rng + ?Sized,
 {
     let (forward_matches, reverse_matches) = plan_matches;
-    verify_detailed_balance_delayed_unchecked(
+    verify_delayed_transition(
         current,
         proposed,
         target,
@@ -1195,7 +1195,7 @@ where
     let mut batch = DetailedBalanceBatchReport::new(Vec::new(), Vec::new());
 
     for (index, transition) in transitions.into_iter().enumerate() {
-        match verify_detailed_balance_delayed_unchecked(
+        match verify_delayed_transition(
             transition.current,
             transition.proposed,
             target,
@@ -1219,7 +1219,7 @@ where
 
 /// Run a delayed-proposal detailed-balance check with an already validated
 /// config, using caller-supplied predicates to identify matching concrete plans.
-fn verify_detailed_balance_delayed_unchecked<S, T, P, R, F, G>(
+fn verify_delayed_transition<S, T, P, R, F, G>(
     current: &S,
     proposed: &S,
     target: &T,
@@ -2779,15 +2779,17 @@ mod tests {
             .to_string(),
             "insufficient forward proposal hits: observed 0, expected at least 1"
         );
-        assert_eq!(
-            DetailedBalanceError::Violation::<DelayedFailure> {
-                residual: 2.0,
+        for residual in [2.0, -2.0, f64::NEG_INFINITY] {
+            let error = DetailedBalanceError::<DelayedFailure>::Violation {
+                residual,
                 tolerance: 1.0,
                 report,
-            }
-            .to_string(),
-            "detailed-balance residual 2 exceeds tolerance 1"
-        );
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("detailed-balance residual {residual} is outside tolerance ±1")
+            );
+        }
 
         let plan_error = DetailedBalanceError::Plan {
             direction: DetailedBalanceDirection::Forward,
@@ -2916,7 +2918,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "reverse acceptance log probability exceeds numerical resolution"
+            "reverse log-weight calculation exceeds numerical resolution"
         );
         assert!(error.source().is_none());
 

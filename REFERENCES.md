@@ -26,21 +26,25 @@ Independent methods are alphabetical within each group; the bibliography retains
 
 | Group | Method or topic | Sources and role |
 | --- | --- | --- |
-| Sampling | [Adaptive warmup](docs/scientific_basis.md#adaptive-warmup) | [12](#ref-12), acceptance-based scale adaptation background; the bounded indicator update is specified by this crate |
+| Sampling | [Adaptive warmup](docs/scientific_basis.md#adaptive-warmup) | [25](#ref-25) for stochastic approximation and [12](#ref-12) for MCMC scale adaptation. This crate chooses the bounded indicator update |
 | Sampling | [Additive target terms](docs/scientific_basis.md#additive-target-terms) | [1](#ref-1), [2](#ref-2), the Metropolis-Hastings contract applied to a combined log weight |
 | Sampling | [Metropolis-Hastings acceptance](docs/scientific_basis.md#metropolis-hastings-contract) | [1](#ref-1), [2](#ref-2), original algorithm sources |
 | Statistics and diagnostics | [Autocorrelation and integrated time](docs/scientific_basis.md#autocorrelation-estimator-contract) | [8](#ref-8), initial sequence estimators; [15](#ref-15), trace-length caution only |
 | Statistics and diagnostics | [Binning](docs/scientific_basis.md#binning-analysis) | [7](#ref-7), blocking for correlated uncertainty |
 | Statistics and diagnostics | [Classical split R-hat](docs/scientific_basis.md#classical-split-r-hat) | [22](#ref-22), original multiple-sequence diagnostic; [13](#ref-13), implemented split variance ratio; [14](#ref-14), rank/folded improvements |
-| Statistics and diagnostics | [Folded and combined R-hat](docs/scientific_basis.md#folded-and-combined-r-hat) | [14](#ref-14), Section 4.2, equation (15); [20](#ref-20), independent component and maximum fixtures |
 | Statistics and diagnostics | [ESS and efficiency](docs/scientific_basis.md#ess-and-wall-clock-efficiency) | [8](#ref-8), [13](#ref-13), integrated-time relation; Stan's pooled multi-chain ESS is a different estimator |
-| Statistics and diagnostics | [Monte Carlo standard errors](docs/scientific_basis.md#monte-carlo-standard-errors) | [14](#ref-14), Section 4.4, beta/order-statistic quantile uncertainty; [19](#ref-19), pinned mean and quantile MCSE conventions |
+| Statistics and diagnostics | [Folded and combined R-hat](docs/scientific_basis.md#folded-and-combined-r-hat) | [14](#ref-14), Section 4.2, equation (15); [20](#ref-20), independent component and maximum fixtures |
+| Statistics and diagnostics | [Monte Carlo standard errors](docs/scientific_basis.md#monte-carlo-standard-errors) | [14](#ref-14), Section 4.4, beta/order-statistic quantile uncertainty; [19](#ref-19), pinned mean and quantile MCSE conventions. The [Ising energy mean](notebooks/ising_trace_analysis.ipynb) uses [8](#ref-8) for single-chain integrated time. See [30](#ref-30), Section 3.1, for MCSE background using batch means. |
 | Statistics and diagnostics | [Multi-chain ESS](docs/scientific_basis.md#multi-chain-effective-sample-size) | [8](#ref-8), initial sequence; [14](#ref-14), Sections 3.2, 4.1, 4.3, bulk/tail/quantile methods; [19](#ref-19), pinned lag boundary and regularization |
 | Statistics and diagnostics | [Online statistics](docs/scientific_basis.md#online-statistics) | [6](#ref-6), Welford accumulation |
-| Statistics and diagnostics | [Proposal validation](docs/scientific_basis.md#proposal-validation) | [1](#ref-1), [2](#ref-2), transition-flow identity; [11](#ref-11), independent-bin tolerance bound |
+| Statistics and diagnostics | [Proposal validation](docs/scientific_basis.md#proposal-validation) | [1](#ref-1), [2](#ref-2), transition-flow identity; [11](#ref-11), simultaneous bin tolerance for independent draws |
+| Statistics and diagnostics | [Quantile point estimates](docs/scientific_basis.md#monte-carlo-standard-errors) | [26](#ref-26), type-7 interpolation of the original draws |
 | Statistics and diagnostics | [Rank-normalized split R-hat](docs/scientific_basis.md#rank-normalized-split-r-hat) | [14](#ref-14), Sections 3.1 and 4.1, equation (14); [18](#ref-18), normal quantiles; [19](#ref-19), independent component fixtures |
 | Statistics and diagnostics | [Rank plots and prefix efficiency](docs/ANALYZING_CHAINS.md#original-chain-ranks-and-prefix-efficiency) | [14](#ref-14), Section 4.5, visualization motivation; [19](#ref-19), pinned SciPy ranks and ArviZ prefix references |
 | Numerical arithmetic | [Compensated summation](docs/scientific_basis.md#autocorrelation-estimator-contract) | [16](#ref-16), Kahan accumulation used by scalar diagnostics |
+| Numerical arithmetic | [FastTwoSum](docs/scientific_basis.md#shared-conventions) | [27](#ref-27), recovery of addition roundoff after ordering by magnitude |
+| Example models | [Banana](docs/benchmark_distributions.md#definitions-and-ground-truth) | [28](#ref-28), twisted Gaussian with the second coordinate reflected |
+| Example models | [Ising chain](docs/ANALYZING_CHAINS.md#follow-along-with-ising-observables) | [29](#ref-29), one-dimensional spin model |
 | Example models | Neal's funnel | [17](#ref-17), original model; [10](#ref-10), conditional scale convention |
 | Example models | Rosenbrock target | [9](#ref-9), normalized conditional-normal construction |
 | General background | [Augmented-space proposal corrections](docs/VALIDATING_PROPOSALS.md#check-the-density-ratio) | [21](#ref-21), auxiliary-variable mappings and Jacobians; callers derive their proposal's correction |
@@ -85,7 +89,8 @@ Reference numbers are stable citation identifiers. Each entry has a permanent an
     [section 16.4: Effective sample size](https://mc-stan.org/docs/2_29/reference-manual/effective-sample-size.html)
     gives the integrated-time relationship and also describes Stan's distinct multi-chain estimator.
 14. <a name="ref-14"></a> Vehtari, Aki, Andrew Gelman, Daniel Simpson, Bob Carpenter, and Paul-Christian Bürkner.
-    "Rank-Normalization, Folding, and Localization: An Improved R-hat for Assessing Convergence of MCMC." *Bayesian Analysis* 16, no. 2 (2021): 667-718.
+    "Rank-Normalization, Folding, and Localization: An Improved R̂ for Assessing Convergence of MCMC (with Discussion)."
+    *Bayesian Analysis* 16, no. 2 (2021): 667-718.
     DOI: [10.1214/20-BA1221](https://doi.org/10.1214/20-BA1221). [arXiv:1903.08008v5](https://arxiv.org/abs/1903.08008v5).
     Sections 3.1 and 4.1, equation (14), define the implemented rank-normalized split component. Section 4.2, equation (15), defines folding and the
     combined maximum. Sections 1.2 and 5.1 and Appendix A motivate the diagnostic's heavy-tail and location sensitivity.
@@ -115,7 +120,7 @@ Reference numbers are stable citation identifiers. Each entry has a permanent an
     The [prefix generator](tests/fixtures/generate_diagnostic_plots.py) pairs these public estimators with SciPy 1.16.2's
     [`rankdata(method="average")`](https://docs.scipy.org/doc/scipy-1.16.2/reference/generated/scipy.stats.rankdata.html) for independently reranked
     [plot fixtures](tests/fixtures/diagnostic_plots.json). Plot ranks include all original prefix draws; estimator ranks follow their split convention.
-20. <a name="ref-20"></a> Stan Development Team. *posterior* 1.7.0,
+20. <a name="ref-20"></a> Bürkner, Paul-Christian, Jonah Gabry, Matthew Kay, and Aki Vehtari. [*posterior*](https://mc-stan.org/posterior/authors.html) 1.7.0,
     [R-hat implementation](https://github.com/stan-dev/posterior/blob/v1.7.0/R/convergence.R).
     Independent `posterior::rhat` oracle for both rank-based components and their maximum, with R 4.5.1 and matrixStats 1.5.0.
     Folding uses all original draws for the pooled median before first/last-half splitting, including odd middle draws.
@@ -133,13 +138,31 @@ Reference numbers are stable citation identifiers. Each entry has a permanent an
 23. <a name="ref-23"></a> Kumar, Ravin, Colin Carroll, Ari Hartikainen, and Osvaldo Martin.
     "ArviZ a Unified Library for Exploratory Analysis of Bayesian Models in Python." *Journal of Open Source Software* 4, no. 33 (2019): 1143.
     DOI: [10.21105/joss.01143](https://doi.org/10.21105/joss.01143). Software credit for the ArviZ package used in [19](#ref-19)'s pinned reference checks.
-24. <a name="ref-24"></a> Martin, Osvaldo A., Oriol Abril-Pla, and Jordan Deklerk. *Exploratory Analysis of Bayesian Models*.
+24. <a name="ref-24"></a> Osvaldo A. Martin, Oriol Abril-Pla, and Jordan Deklerk. *Exploratory Analysis of Bayesian Models*.
     Zenodo, 2025; online edition updated 2026.
     DOI: [10.5281/zenodo.15127548](https://doi.org/10.5281/zenodo.15127548). [Online book](https://arviz-devs.github.io/EABM/).
     [Chapter 4: MCMC Diagnostics](https://arviz-devs.github.io/EABM/Chapters/MCMC_diagnostics.html)
     provides practical guidance on traces, ranks, R-hat, ESS, and MCSE.
     The authors recommend this concept DOI, which resolves to the latest version;
     estimator papers and pinned implementation records specify the crate's numerical methods.
+25. <a name="ref-25"></a> Robbins, Herbert, and Sutton Monro. "A Stochastic Approximation Method."
+    *The Annals of Mathematical Statistics* **22** (1951), 400–407.
+    DOI: [10.1214/aoms/1177729586](https://doi.org/10.1214/aoms/1177729586).
+26. <a name="ref-26"></a> Hyndman, Rob J., and Yanan Fan. "Sample Quantiles in Statistical Packages."
+    *The American Statistician* **50** (1996), 361–365.
+    DOI: [10.1080/00031305.1996.10473566](https://doi.org/10.1080/00031305.1996.10473566).
+27. <a name="ref-27"></a> Dekker, T. J. "A floating-point technique for extending the available precision."
+    *Numerische Mathematik* **18** (1971), 224–242.
+    DOI: [10.1007/BF01397083](https://doi.org/10.1007/BF01397083).
+28. <a name="ref-28"></a> Haario, Heikki, Eero Saksman, and Johanna Tamminen. "Adaptive proposal distribution for random walk Metropolis algorithm."
+    *Computational Statistics* **14** (1999), 375–395.
+    DOI: [10.1007/s001800050022](https://doi.org/10.1007/s001800050022).
+29. <a name="ref-29"></a> Ising, Ernst. "Beitrag zur Theorie des Ferromagnetismus."
+    *Zeitschrift für Physik* **31** (1925), 253–258.
+    DOI: [10.1007/BF02980577](https://doi.org/10.1007/BF02980577).
+30. <a name="ref-30"></a> Flegal, James M., Murali Haran, and Galin L. Jones. "Markov Chain Monte Carlo: Can We Trust the Third Significant Figure?"
+    *Statistical Science* **23**, no. 2 (2008), 250–260.
+    DOI: [10.1214/08-STS257](https://doi.org/10.1214/08-STS257).
 
 ## Related crates
 

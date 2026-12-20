@@ -152,7 +152,7 @@ jobs:
       - name: Install registry tooling runner
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.13"
+          version: "0.13.16"
           enable-cache: false
           cache-python: false
 
@@ -165,8 +165,8 @@ jobs:
           VALIDATED_ATTEMPT: ${{ needs.package.outputs.validated-attempt }}
         working-directory: ${{ runner.temp }}
         run: |
-          uvx --no-config --isolated --managed-python --exclude-newer 2026-12-07T05:54:29Z \
-            --from research-repo-tools==0.3.6 python -I - <<'PY'
+          uvx --no-config --isolated --managed-python --exclude-newer 2026-12-12T02:47:02Z \
+            --from research-repo-tools==0.3.7 python -I - <<'PY'
           import os
           import re
           from pathlib import Path

@@ -13,11 +13,12 @@ import math
 import platform
 import sys
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
 
+FIXTURE = Path(__file__).with_name("combined_rhat.json")
 EXPECTED_CASES = frozenset(
     {
         "binary_folded_degeneracy",
@@ -101,7 +102,7 @@ def verify_component(name: str, component: str, actual: float, expected: float |
 
 def main() -> None:
     """Print both components, their maximum, and the pinned runtime versions."""
-    fixture: object = json.loads(Path(__file__).with_name("combined_rhat.json").read_bytes())
+    fixture: object = json.loads(FIXTURE.read_bytes())
     if not isinstance(fixture, dict):
         message = "Combined R-hat fixture must be an object"
         raise TypeError(message)
@@ -141,5 +142,18 @@ def main() -> None:
     sys.stdout.write(f"Python {python_version}; ArviZ {version('arviz')}; NumPy {version('numpy')}; SciPy {version('scipy')}\n")
 
 
+def cli() -> int:
+    """Report input and runtime errors without a traceback."""
+    if sys.argv[1:]:
+        message = "generate_combined_rhat.py takes no arguments"
+        raise SystemExit(message)
+    try:
+        main()
+    except (OSError, PackageNotFoundError, TypeError, ValueError) as error:
+        sys.stderr.write(f"{FIXTURE}: {error}\n")
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(cli())

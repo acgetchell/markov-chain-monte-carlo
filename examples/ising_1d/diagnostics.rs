@@ -2,8 +2,8 @@
 
 use std::{
     fmt::{Debug, Display},
-    fs::{self, File},
-    io::{BufWriter, Write},
+    fs,
+    io::Write,
     time::Duration,
 };
 
@@ -15,7 +15,7 @@ use markov_chain_monte_carlo::{
 };
 use serde_json::{Value, json};
 
-use super::{BURN_IN, ExampleError, Ising, SAMPLES};
+use super::{BURN_IN, ExampleError, Ising, Output, SAMPLES};
 
 const PREFIXES: [usize; 8] = [64, 127, 256, 512, 1_024, 4_096, 8_192, SAMPLES as usize];
 
@@ -82,11 +82,11 @@ fn write_report(runs: &[Value], cases: &[Case<'_>]) -> Result<(), ExampleError> 
         "runs": runs,
     });
     fs::create_dir_all("target")?;
-    let mut file = BufWriter::new(File::create("target/diagnostics.json")?);
+    let mut file = Output::create("target/diagnostics.json")?;
     serde_json::to_writer_pretty(&mut file, &output)?;
     writeln!(file)?;
     file.flush()?;
-    let mut csv = BufWriter::new(File::create("target/diagnostics_trace.csv")?);
+    let mut csv = Output::create("target/diagnostics_trace.csv")?;
     writeln!(csv, "run_id,observable,chain_id,draw,value")?;
     for case in cases {
         for name in case.trace.observable_names() {
@@ -152,16 +152,26 @@ fn prefix_json(run: &ObservableRun<'_>, length: usize) -> Result<Value, ExampleE
     let timing_reason = "prefix_not_timed";
     let rhat = CombinedRhat::estimate(&chains)?;
     let tail = TailEss::estimate(&chains)?;
-    let quantiles: Vec<_> = [0.05, 0.5, 0.95].into_iter().map(|probability| {
+    let quantiles: Vec<_> = [
+        (0.05, tail.lower()),
+        (
+            0.5,
+            EssEstimate::estimate(&chains, EssEstimator::Quantile(0.5)),
+        ),
+        (0.95, tail.upper()),
+    ]
+    .into_iter()
+    .map(|(probability, ess)| {
         let mcse = QuantileMcse::estimate(&chains, probability);
         json!({
             "probability": probability,
-            "ess": ess_json(EssEstimate::estimate(&chains, EssEstimator::Quantile(probability)), timing.as_ref(), timing_reason),
+            "ess": ess_json(ess, timing.as_ref(), timing_reason),
             "mcse": metric(mcse.map(QuantileMcse::value)),
             "quantile": mcse.ok().map(QuantileMcse::quantile),
             "interval": mcse.ok().map(QuantileMcse::interval),
         })
-    }).collect();
+    })
+    .collect();
     let single: Vec<_> = chains
         .iter()
         .enumerate()
