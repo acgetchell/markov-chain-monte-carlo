@@ -6,6 +6,7 @@ import json
 import math
 import statistics
 import sys
+from contextlib import chdir
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -57,7 +58,7 @@ def write_ising_trace(path: Path) -> None:
 def test_blank_path_override_fails_before_fallback_or_publication(
     project: NotebookProject, monkeypatch: pytest.MonkeyPatch, notebook: str, variable: str, blank: str
 ) -> None:
-    monkeypatch.chdir(project.root)
+    original_directory = Path.cwd()
     trace = project.root / "target/ising_1d_trace.csv"
     write_ising_trace(trace)
     prior_trace = trace.read_bytes()
@@ -66,8 +67,10 @@ def test_blank_path_override_fails_before_fallback_or_publication(
     monkeypatch.setenv(variable, blank)
     path = project.root / f"notebooks/{notebook}.ipynb"
     cell = next(cell for cell in json.loads(path.read_bytes())["cells"] if cell["cell_type"] == "code")
-    with pytest.raises(ValueError, match=f"{variable} must be a nonblank path"):
+    with chdir(project.root), pytest.raises(ValueError, match=f"{variable} must be a nonblank path"):
         exec("".join(cell["source"]), {})  # noqa: S102 - exercise the real notebook input selection.
+    # Windows cannot remove the isolated project while it is the process cwd.
+    assert Path.cwd() == original_directory
     assert trace.read_bytes() == prior_trace
     assert manifest.read_bytes() == b"prior output\r\n"
 
