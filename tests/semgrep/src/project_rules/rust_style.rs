@@ -192,6 +192,19 @@ fn multiline_expect_without_reason(value: usize) -> f64 {
 }
 
 // ok: mcmc.rust.expect-requires-reason
+#[expect(unused_variables, reason /* explanation */ = "intentional")]
+fn expect_with_comment_before_equals(unused: usize) {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(unused_variables, reason // explanation
+    = "intentional")]
+fn expect_with_line_comment_before_equals(unused: usize) {}
+
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(unused_variables /* reason = "commented out" */)]
+fn expect_with_only_commented_reason(unused: usize) {}
+
+// ok: mcmc.rust.expect-requires-reason
 #[expect(
     clippy::cast_precision_loss,
     reason = "demonstrate a documented outer lint expectation",

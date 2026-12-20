@@ -523,10 +523,13 @@ rules:
         - "/examples/**/*.rs"
       exclude:
         - "/tests/semgrep/**"
-    # Consume comments as units so a commented-out reason cannot justify a lint.
+    # Ignore commented-out reasons, but allow comments between reason and =.
     pattern-regex: |-
       (?mx) ^[ \t]*\#\s*!?\s*\[\s*expect\s*\(
-      (?: //[^\n]*+ | (?>/\*(?s:.*?)\*/) | (?!\breason\s*=)[^/\]\)] )*
+      (?:
+        //[^\n]*+ | (?>/\*(?s:.*?)\*/)
+        | (?! \breason (?: \s++ | //[^\n]*+ | (?>/\*(?s:.*?)\*/) )* = ) [^/\]\)]
+      )*
       \)\s*\]
 
   - id: mcmc.github-actions.external-action-sha-pinned

@@ -155,7 +155,7 @@ report-layout = "aggregate"
 "mcmc.rust.no-box-dyn-error-in-src" = 1
 "mcmc.rust.public-error-enums-non-exhaustive" = 2
 "mcmc.rust.no-clippy-allow-lints" = 1
-"mcmc.rust.expect-requires-reason" = 4
+"mcmc.rust.expect-requires-reason" = 5
 
 [tool.research-repo-tools.semgrep.counts."tests/semgrep/src/project_rules/algebraic_float.rs"]
 "mcmc.rust.no-algebraic-f64-operations" = 60

@@ -347,8 +347,9 @@ jobs:
   confirm-draft:
     needs: [runtime, verify]
     runs-on: ubuntu-24.04
-    # The draft, inventory and tag reads each have a separate retry budget.
-    timeout-minutes: 120
+    # RRT allows 3 x 10 minutes each for the draft, inventory, tag ref and
+    # up to five tag objects. Reserve 30 minutes for setup, backoff and reporting.
+    timeout-minutes: 270
     permissions:
       actions: read
       contents: write
