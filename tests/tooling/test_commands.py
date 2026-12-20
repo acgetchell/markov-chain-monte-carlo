@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -41,9 +42,43 @@ def test_scientific_checks_and_full_platform_ci_remain_wired() -> None:
     assert notebook.count(consumer) == 1
     assert notebook.index(producer) < notebook.index(consumer)
     workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert "run: just ci" in workflow
-    for platform in ("ubuntu-latest", "macos-latest", "windows-latest"):
-        assert platform in workflow
+    build = yaml.safe_load(workflow)["jobs"]["build"]
+    platforms = {"ubuntu-latest", "macos-latest", "windows-latest"}
+    assert build["runs-on"] == "${{ matrix.os }}"
+    assert build.get("name", "build") == "build"
+    assert set(build["strategy"]["matrix"]) == {"os"}
+    assert sorted(build["strategy"]["matrix"]["os"]) == sorted(platforms)
+    assert any(step.get("run") == "just ci-native" for step in build["steps"])
+    evidence = tomllib.loads((REPO_ROOT / "tooling/release-evidence.toml").read_text(encoding="utf-8"))
+    jobs = {job["name"]: job["runner-labels"] for job in evidence["jobs"] if job["name"].startswith("build (")}
+    assert jobs == {f"build ({platform})": [platform] for platform in platforms}
+
+
+@pytest.mark.parametrize("recipe", ["diagnostic-plots-figures", "notebook-ising-figure"])
+@pytest.mark.parametrize("override", ["MCMC_NOTEBOOK_OUTPUT_DIR", "MCMC_DIAGNOSTICS_PATH", "MCMC_TRACE_PATH", "MCMC_REPO_ROOT"])
+@pytest.mark.parametrize("value", ["", "redirected"])
+def test_tracked_figure_refresh_rejects_redirected_output(recipe: str, override: str, value: str, tmp_path: Path) -> None:
+    """A redirected render must never cause a stale default figure to be promoted."""
+    shutil.copyfile(REPO_ROOT / "justfile", tmp_path / "justfile")
+    name = "diagnostics/rank_overlays.png" if recipe == "diagnostic-plots-figures" else "ising_energy_trace.png"
+    stale = tmp_path / "target/notebooks" / name
+    stale.parent.mkdir(parents=True)
+    stale.write_bytes(b"old")
+    # Setting an empty value via the Windows CRT can remove the variable.
+    # Supply the complete child environment, including the empty entry.
+    environment = os.environ.copy()
+    for key in ("MCMC_NOTEBOOK_OUTPUT_DIR", "MCMC_DIAGNOSTICS_PATH", "MCMC_TRACE_PATH", "MCMC_REPO_ROOT"):
+        environment.pop(key, None)
+    environment[override] = value
+    executable = shutil.which("just")
+    assert executable is not None
+    result = subprocess.run(  # noqa: S603
+        [executable, recipe], cwd=tmp_path, env=environment, capture_output=True, encoding="utf-8", check=False
+    )
+    assert result.returncode != 0
+    assert "Unset notebook path overrides" in result.stderr
+    assert stale.read_bytes() == b"old"
+    assert not (tmp_path / "docs").exists()
 
 
 @pytest.mark.parametrize(("status_exit", "status_output", "expected_dirty"), [(0, "", "false"), (0, " M src/lib.rs", "true"), (128, "", None)])
@@ -141,15 +176,36 @@ def test_clippy_sarif_analysis_propagates_pipeline_failures(failure: str | None,
     assert "always()" in upload["if"]
 
 
-def test_release_credentials_and_shared_commands_are_separated() -> None:
+def test_benchmark_workflow_verifies_and_confirms_the_same_transfer() -> None:
     jobs = yaml.safe_load((REPO_ROOT / ".github/workflows/release-benchmarks.yml").read_bytes())["jobs"]
-    assert set(jobs) == {"runtime", "fetch", "verify"}
-    assert jobs["fetch"]["permissions"]["contents"] == "write"
-    assert all("actions/checkout@" not in step.get("uses", "") for step in jobs["fetch"]["steps"])
+    assert set(jobs) == {"runtime", "fetch", "verify", "confirm-draft"}
+    authorization = jobs["runtime"]["if"]
+    assert "github.actor == 'acgetchell'" in authorization
+    assert "github.triggering_actor == 'acgetchell'" in authorization
+    assert "github.ref == format('refs/tags/{0}', inputs.tag)" in authorization
+    assert "github.run_attempt" not in authorization
+    assert jobs["fetch"]["needs"] == "runtime"
+    assert set(jobs["verify"]["needs"]) == {"fetch", "runtime"}
+    assert set(jobs["confirm-draft"]["needs"]) == {"runtime", "verify"}
+    for name, step_id in (("fetch", "retrieve"), ("confirm-draft", "confirm")):
+        job = jobs[name]
+        assert job["permissions"] == {"actions": "read", "contents": "write"}
+        assert all("actions/checkout@" not in step.get("uses", "") for step in job["steps"])
+        assert job["env"]["HANDOFF_ATTEMPT"] == "${{ needs.runtime.outputs.attempt }}"
+        marker = next(step for step in job["steps"] if step.get("name") == "Confirm exhausted GitHub read retries")
+        assert marker["if"] == f"failure() && steps.{step_id}.outcome == 'failure' && steps.{step_id}.outputs.transient_read == 'true'"
     assert jobs["verify"]["permissions"] == {"contents": "read", "checks": "read", "actions": "read"}
     assert "release workflow receive-benchmark" in yaml.safe_dump(jobs["fetch"])
     assert "release workflow check-benchmark" in yaml.safe_dump(jobs["verify"])
+    assert "check_release_source" in yaml.safe_dump(jobs["verify"])
+    assert "release workflow confirm-benchmark" in yaml.safe_dump(jobs["confirm-draft"])
     assert "performance measure" not in yaml.safe_dump(jobs)
+
+
+def test_setup_separates_full_installation_from_selected_tools() -> None:
+    # RRT starts from tooling alone, then replaces the environment with dev.
+    groups = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
+    assert {"include-group": "tooling"} in groups["dev"]
     setup = yaml.safe_load((REPO_ROOT / ".github/actions/setup-toolchain/action.yml").read_bytes())
     setup_steps = setup["runs"]["steps"]
     installer = next(step for step in setup_steps if step.get("run", "").endswith("research-repo-tools setup"))
@@ -309,6 +365,8 @@ def test_managed_update_preserves_python_tool_policy_without_setup() -> None:
     config = manifest["tool"]["research-repo-tools"]
     assert config["toolchain"]["inherit-python"] is True
     assert config["toolchain"]["inherit-python-tools"] is True
+    assert config["toolchain"]["inherit-rust"] is True
+    assert config["toolchain"]["inherit-rust-msrv"] is True
     assert all(tool in manifest["dependency-groups"]["dev"] for tool in ("pytest", "ruff", "ty"))
     for name in ("dprint", "rumdl"):
         assert name in config["toolchain"]["binaries"]

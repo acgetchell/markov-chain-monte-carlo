@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 arima = { version = "=0.3.0", default-features = false }
-rand = "=0.10.4"
+rand = "=0.10.5"
 
 [dev-dependencies]
 criterion = "=0.8.2"

@@ -157,6 +157,19 @@ fn pinned_reference_corpus_and_input_immutability() {
 }
 
 #[test]
+fn quantile_indicator_excludes_the_upper_endpoint_after_span_rounding() {
+    let high = 2.0_f64.powi(54);
+    let draws = [1.0, high, high, high, high, high];
+    let other = [high; 6];
+    let p = 1.0_f64.next_down() / 11.0;
+    // The interpolated cutoff rounds to high - 2. Only the first draw qualifies.
+    let estimate = EssEstimate::estimate(&[&draws, &other], EssEstimator::Quantile(p)).unwrap();
+    let indicator = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let direct = EssEstimate::estimate(&[&indicator, &[0.0; 6]], EssEstimator::Mean).unwrap();
+    assert_eq!(estimate.value(), direct.value());
+}
+
+#[test]
 fn quantile_interpolation_preserves_subnormal_order_statistics() {
     let unit = f64::from_bits(1);
     // Both pairs have exact midpoint unit, including across the normal/subnormal boundary.
@@ -276,6 +289,19 @@ fn chain_order_and_time_reversal_match_reference_corpus() {
 }
 
 #[test]
+fn last_nonnegative_pair_can_contribute_a_negative_even_term() {
+    // Four length-five halves give W=4/5 and V+=73/75. Direct biased
+    // autocovariances yield (rho1, rho2, rho3) = (-7, -19, 89)/365.
+    // The second pair is strictly positive. At the lag boundary only
+    // rho2 contributes, so tau = 1 + 2*rho1 + rho2 = 332/365.
+    let a = [0.0, 0.0, 2.0, 0.0, 0.0].repeat(2);
+    let b = [1.0, 1.0, 3.0, 1.0, 1.0].repeat(2);
+    let ess = EssEstimate::estimate(&[&a, &b], EssEstimator::Mean).unwrap();
+    assert!(!ess.is_regularized());
+    assert_relative_eq!(ess.value(), 20.0 * 365.0 / 332.0, epsilon = 1e-12);
+}
+
+#[test]
 fn median_indicator_zero_pair_has_only_the_two_reference_rounding_limits() {
     // CI counterexample: the exact median is -1. With eight five-draw halves,
     // indicator W=9/40 and V+=13/50 give rho[1]=1/10, rho[2]=-3/260,
@@ -335,7 +361,7 @@ fn between_chain_disagreement_and_antithetic_regularization_are_visible() {
 }
 
 #[test]
-fn inputs_probabilities_and_degenerate_results_have_typed_outcomes() {
+fn precision_estimators_share_method_neutral_chain_count_errors() {
     let valid = [0.0, 1.0, 2.0, 3.0];
     for result in [
         EssEstimate::estimate(&[&valid], EssEstimator::Mean).map(drop),
@@ -354,8 +380,17 @@ fn inputs_probabilities_and_degenerate_results_have_typed_outcomes() {
             Some(SplitRhatError::InsufficientChains { count: 1, .. })
         ));
         assert_eq!(error.to_string(), cause.to_string());
+        assert_eq!(
+            error.to_string(),
+            "at least two original chains are required, got 1"
+        );
         assert!(cause.source().is_none());
     }
+}
+
+#[test]
+fn inputs_probabilities_and_degenerate_results_have_typed_outcomes() {
+    let valid = [0.0, 1.0, 2.0, 3.0];
     for probability in [
         0.0,
         -0.0,

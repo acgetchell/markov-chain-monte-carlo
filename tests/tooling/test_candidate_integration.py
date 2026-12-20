@@ -37,7 +37,7 @@ from research_repo_tools.host_metadata import HostMetadata
 from research_repo_tools.measurement import load_measurement, resolve_revision
 from research_repo_tools.process import run_command, run_git_bytes
 from research_repo_tools.publication import publish_publication
-from research_repo_tools.registry import RegistryVersion
+from research_repo_tools.registry import AbsentVersion, RegistryVersion
 from research_repo_tools.release_assets import ReleaseTarget
 from research_repo_tools.release_backup import acquisition_directory, evidence_directory
 from research_repo_tools.releases import PublishedRelease
@@ -384,7 +384,7 @@ def acquired(
 
 
 def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvider, patch: pytest.MonkeyPatch) -> None:
-    """Run the hosted receiver and verifier on the reviewed transfer and on a substituted crate."""
+    """Verify the staged bytes and confirm the original asset identities before review."""
     tag = "v0.5.42"
     target = ReleaseTarget(REPOSITORY, tag, 42, final, tag)
     crate = f"markov-chain-monte-carlo-{tag[1:]}.crate"
@@ -395,7 +395,8 @@ def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvi
         work = state / ("substituted" if altered else "original")
         work.mkdir()
         inputs = files | {crate: provider.crate + (b"changed" if altered else b"")}
-        transfer = deterministic_json(install_transfer(work, patch, target, inputs))
+        receipt, observed = install_transfer(work, patch, target, inputs)
+        transfer = deterministic_json(receipt)
         event = {"inputs": {"tag": tag, "transfer": transfer.decode(), "digest": hashlib.sha256(transfer).hexdigest()}}
         (work / "event.json").write_bytes(deterministic_json(event))
         directory = ["--directory", str(work / "incoming")]
@@ -408,6 +409,13 @@ def check_benchmark(root: Path, state: Path, final: str, provider: EvidenceProvi
             assert "staged Cargo archive differs from the independently signed native artifact" in errors.getvalue()
         else:
             assert status == 0, errors.getvalue()
+            confirm = [*command, "confirm-benchmark", "--repository", REPOSITORY]
+            assert shared_main(confirm) == 0
+            # Re-uploading the same bytes replaces the live asset without changing its digest.
+            observed[crate]["id"] = len(observed) + 1
+            with redirect_stderr(io.StringIO()) as errors:
+                assert shared_main(confirm) == 1
+                assert "release assets differ from the reviewed inventory" in errors.getvalue()
 
 
 def check_published_approval(root: Path, owner: Path, state: Path, provider: EvidenceProvider, patch: pytest.MonkeyPatch) -> None:
@@ -447,7 +455,8 @@ def check_published_approval(root: Path, owner: Path, state: Path, provider: Evi
     patch.setattr("research_repo_tools.published_event._receive_event", lambda *_args: (receipt, lambda: None))
     patch.setattr("research_repo_tools.registry_dispatch._tools", lambda _root: CARGO_TOOLS)
     patch.setattr(
-        "research_repo_tools.registry_dispatch.lookup_version", lambda registry, name, version: RegistryVersion(registry, name, version, present=False)
+        "research_repo_tools.registry_dispatch.lookup_version",
+        lambda registry, name, version: RegistryVersion(package=name, version=version, status=AbsentVersion(registry)),
     )
     patch.setattr("research_repo_tools.release_publishing._remote_commit", lambda *_args: final)
     patch.setattr("research_repo_tools.changelog.notes", lambda *_args: ("Fixture release notes", tag))

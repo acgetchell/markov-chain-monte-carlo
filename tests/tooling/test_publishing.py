@@ -16,7 +16,7 @@ from research_repo_tools import changelog, config, dependency_provenance, releas
 from research_repo_tools.cli import main
 from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.process import run_command
-from research_repo_tools.registry import RegistryVersion
+from research_repo_tools.registry import PublishedCrate, RegistryVersion
 from research_repo_tools.release_assets import ReleaseTarget, serialize_release_target
 from research_repo_tools.release_publishing import require_checks
 
@@ -116,7 +116,7 @@ def release_event(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, 
         body=changelog.notes(POLICY, TAG)[0],
     )
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
-    return {"checks": checks, "release": release}
+    return {"checks": checks, "release": release, "event_file": event_file}
 
 
 @pytest.mark.usefixtures("release_event")
@@ -175,7 +175,8 @@ def test_post_upload_verification_rechecks_the_reviewed_release(
             release = replace(release, body="Edited after upload\n")
         elif drift == "tag":
             commit = "b" * 40
-        return RegistryVersion("crates-io", package, version, present=True, checksum=("d" if drift == "registry-checksum" else "c") * 64)
+        checksum = ("d" if drift == "registry-checksum" else "c") * 64
+        return RegistryVersion(package=package, version=version, status=PublishedCrate(checksum))
 
     monkeypatch.setattr(release_publishing, "lookup_release", lambda *_args: release)
     monkeypatch.setattr(release_publishing, "_remote_commit", lambda *_args: commit)
@@ -190,7 +191,7 @@ def test_post_upload_verification_rechecks_the_reviewed_release(
             "notes": "release body differs from generated changelog notes",
             "tag": "published tag differs from captured source",
             "registry-checksum": "expected " + "c" * 64 + " from the retained .crate",
-            "missing-crate": "is missing or empty",
+            "missing-crate": f"required release asset 'markov-chain-monte-carlo-{VERSION}.crate' is missing, empty or incomplete",
         }[drift]
         assert diagnostic in capsys.readouterr().err
 
@@ -200,15 +201,9 @@ def test_release_notes_stdout_excludes_setup_diagnostics() -> None:
     script = dry_run(REPO_ROOT, "release-notes", [TAG]).stderr
     runner = (
         "uv() {\n"
-        '  if [[ "$*" == "run --locked --no-sync --no-python-downloads research-repo-tools deps check-uv" ]]; then\n'
-        "    printf '%s\\n' 'fixture setup diagnostic'\n"
-        '  elif [[ "$*" == "sync --locked --group dev" ]]; then\n'
-        "    return 0\n"
-        "  else\n"
-        '    [[ "$1 $2 $3 $4 $5" == "run --locked --group dev research-repo-tools" ]] || return 90\n'
-        "    shift 5\n"
-        f'    {shlex.quote(sys.executable)} -m research_repo_tools --root {shlex.quote(str(REPO_ROOT))} "$@"\n'
-        "  fi\n"
+        '  [[ "$1 $2 $3 $4 $5" == "run --locked --group dev research-repo-tools" ]] || return 90\n'
+        "  shift 5\n"
+        f'  {shlex.quote(sys.executable)} -m research_repo_tools --root {shlex.quote(str(REPO_ROOT))} "$@"\n'
         "}\n"
     )
     result = run_command("bash", ["--noprofile", "--norc", "-euc", runner + script], cwd=REPO_ROOT, check=False)
@@ -302,20 +297,30 @@ def test_actual_required_scientific_checks_fail_closed(failure: str) -> None:
         require_checks([{"total_count": len(runs), "check_runs": runs}], COMMIT, settings.required_checks)
 
 
-@pytest.mark.parametrize("change", [{"draft": True}, {"prerelease": True}, {"id": 0}, {"tag_name": "v0.5.1-rc.1"}])
-def test_consumer_gate_rejects_invalid_event_before_network(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, object]) -> None:
-    release = {"id": 1, "draft": False, "prerelease": False, "tag_name": "v0.5.1", **change}
-    event = tmp_path / "release.json"
-    event.write_text(json.dumps({"action": "published", "repository": {"full_name": REPOSITORY}, "release": release}), encoding="utf-8", newline="\n")
-    for key, value in {
-        "GITHUB_EVENT_NAME": "release",
-        "GITHUB_REPOSITORY": REPOSITORY,
-        "GITHUB_SHA": COMMIT,
-        "GITHUB_REF": "refs/tags/v0.5.1",
-        "GITHUB_EVENT_PATH": str(event),
-    }.items():
-        monkeypatch.setenv(key, value)
-    assert main(["--root", str(REPO_ROOT), "release", "gate", "v0.5.1"]) == 1
+@pytest.mark.parametrize(
+    ("change", "diagnostic"),
+    [
+        ({"draft": True}, "published and stable"),
+        ({"prerelease": True}, "published and stable"),
+        ({"id": 0}, "invalid release identity"),
+        ({"tag_name": "v0.5.1-rc.1"}, "stable"),
+    ],
+)
+def test_consumer_gate_rejects_invalid_event_before_network(
+    release_event: dict[str, Any], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: dict[str, object], diagnostic: str
+) -> None:
+    def unexpected_lookup(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("invalid events must fail before remote lookup")
+
+    for name in ("_api", "_remote_commit", "lookup_release"):
+        monkeypatch.setattr(release_publishing, name, unexpected_lookup)
+    monkeypatch.setattr(dependency_provenance, "check_release_dependencies", unexpected_lookup)
+    event = release_event["event_file"]
+    payload = json.loads(event.read_bytes())
+    payload["release"].update(change)
+    event.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    assert main(["--root", str(REPO_ROOT), "release", "gate", TAG]) == 1
+    assert diagnostic in capsys.readouterr().err
 
 
 def test_settings_payloads_restrict_deployments_and_allow_only_pinned_authentication() -> None:

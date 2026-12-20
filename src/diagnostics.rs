@@ -24,7 +24,8 @@
 //!   [`Sampler::step`](crate::Sampler::step)) returns a [`Step`] whose unit
 //!   metadata preserves the same exact outcome signal.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Write};
@@ -728,13 +729,14 @@ impl TraceRecorder {
     /// Record the current state of `chain` after a completed step.
     ///
     /// Observable values must be supplied in the same order as the recorder's
-    /// observable names. All values are collected before a row is appended.
+    /// observable names. Only one row is buffered, and width is checked before append.
     /// If collection unwinds or the row width is rejected, the recorder is
     /// unchanged. Recording neither advances nor rolls back the supplied chain.
     ///
     /// ```
+    /// use markov_chain_monte_carlo::prelude::by_value::Proposal;
     /// use markov_chain_monte_carlo::prelude::{
-    ///     Chain, ChainId, McmcError, Target, TraceError, TraceRecorder, TraceStepOutcome,
+    ///     Chain, ChainId, McmcError, Target, TraceError, TraceRecorder,
     /// };
     ///
     /// # #[derive(Debug)]
@@ -754,10 +756,16 @@ impl TraceRecorder {
     ///     fn log_prob(&self, _: &i32) -> f64 { 0.0 }
     /// }
     ///
-    /// let chain = Chain::new(4, &Flat)?;
+    /// struct FlipBits;
+    /// impl Proposal<i32> for FlipBits {
+    ///     fn propose<R: rand::Rng + ?Sized>(&self, value: &i32, _: &mut R) -> i32 { value ^ 0b111 }
+    /// }
+    /// let mut chain = Chain::new(3, &Flat)?;
+    /// let step = chain.step(&Flat, &FlipBits, &mut rand::rng())?;
     /// let mut recorder = TraceRecorder::new(ChainId::new(0), ["value"])?;
     ///
-    /// recorder.record(&chain, TraceStepOutcome::accepted(), [f64::from(*chain.state())])?;
+    /// recorder.record(&chain, (&step).into(), [f64::from(*chain.state())])?;
+    /// assert_eq!(recorder.trace().records()[0].step(), 1);
     ///
     /// assert_eq!(recorder.trace().records()[0].observable_values(), &[4.0]);
     /// # Ok::<(), ExampleError>(())
@@ -773,7 +781,24 @@ impl TraceRecorder {
         outcome: TraceStepOutcome,
         observable_values: impl IntoIterator<Item = f64>,
     ) -> Result<(), TraceError> {
-        let values = observable_values.into_iter().collect();
+        let expected = self.trace.observable_names.len();
+        // A short row ends at its first None, even if the producer can resume.
+        let mut row = observable_values.into_iter().fuse();
+        let (minimum, maximum) = row.size_hint();
+        // Do not short-circuit ordinary producers. Their final read can fail
+        // even when their size hint is exact.
+        if maximum == Some(minimum) && std::alloc::Layout::array::<f64>(minimum).is_err() {
+            return Err(TraceError::ObservableCountMismatch {
+                expected,
+                actual: minimum,
+            });
+        }
+        // Keep at most one row, even for a producer with an unknown width.
+        let values: Vec<_> = row.by_ref().take(expected).collect();
+        let actual = row.fold(values.len(), |count, _| count.saturating_add(1));
+        if actual != expected {
+            return Err(TraceError::ObservableCountMismatch { expected, actual });
+        }
         let record = TraceRecord::new(
             self.chain_id,
             chain.total_steps(),
@@ -792,9 +817,11 @@ impl TraceRecorder {
 fn validate_observable_names(
     observable_names: impl IntoIterator<Item = impl Into<String>>,
 ) -> Result<Vec<String>, TraceError> {
-    let names: Vec<_> = observable_names.into_iter().map(Into::into).collect();
-    let mut seen = BTreeSet::new();
-    for (index, name) in names.iter().enumerate() {
+    // Validate as we read. An invalid first name must not cause an allocation
+    // for the producer's entire advertised length.
+    let mut positions = BTreeMap::new();
+    for (index, name) in observable_names.into_iter().enumerate() {
+        let name = name.into();
         if name.is_empty() {
             return Err(TraceError::EmptyObservableName { index });
         }
@@ -802,11 +829,22 @@ fn validate_observable_names(
             name.as_str(),
             "chain_id" | "step" | "accepted" | "proposed" | "log_prob"
         ) {
-            return Err(TraceError::ReservedObservableName { name: name.clone() });
+            return Err(TraceError::ReservedObservableName { name });
         }
-        if !seen.insert(name.as_str()) {
-            return Err(TraceError::DuplicateObservableName { name: name.clone() });
+        match positions.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            Entry::Occupied(entry) => {
+                return Err(TraceError::DuplicateObservableName {
+                    name: entry.remove_entry().0,
+                });
+            }
         }
+    }
+    let mut names = vec![String::new(); positions.len()];
+    for (name, index) in positions {
+        names[index] = name;
     }
     Ok(names)
 }
@@ -831,6 +869,9 @@ fn write_csv_field(writer: &mut impl Write, value: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use approx::assert_relative_eq;
 
     use super::*;
@@ -876,6 +917,25 @@ mod tests {
     }
 
     #[test]
+    fn recorder_stops_at_the_first_end_of_a_short_row() {
+        let chain = Chain::new(3, &Flat).unwrap();
+        let mut recorder =
+            TraceRecorder::new(ChainId::new(7), ["magnetization", "energy"]).unwrap();
+        let before = recorder.clone();
+        let mut rows = [Some(1.0), None, Some(2.0), Some(3.0)].into_iter();
+        let row = iter::from_fn(|| rows.next().flatten());
+        assert_eq!(
+            recorder.record(&chain, TraceStepOutcome::accepted(), row),
+            Err(TraceError::ObservableCountMismatch {
+                expected: 2,
+                actual: 1,
+            })
+        );
+        assert_eq!(recorder, before);
+        assert_eq!(rows.next(), Some(Some(2.0)));
+    }
+
+    #[test]
     fn recorder_retries_after_rejected_or_interrupted_collection() {
         let chain = Chain::new(3, &Flat).unwrap();
         let mut recorder =
@@ -883,6 +943,35 @@ mod tests {
         recorder
             .record(&chain, TraceStepOutcome::accepted(), [1.25, -0.5])
             .unwrap();
+
+        let before = recorder.clone();
+        for (result, actual) in [
+            (
+                recorder.record(
+                    &chain,
+                    TraceStepOutcome::accepted(),
+                    iter::repeat_n(0.0, usize::MAX),
+                ),
+                usize::MAX,
+            ),
+            (
+                recorder.record(
+                    &chain,
+                    TraceStepOutcome::accepted(),
+                    [1.0; 5].into_iter().filter(|_| true),
+                ),
+                5,
+            ),
+        ] {
+            assert_eq!(
+                result,
+                Err(TraceError::ObservableCountMismatch {
+                    expected: 2,
+                    actual
+                })
+            );
+        }
+        assert_eq!(recorder, before);
 
         for collected_before_panic in 0..=2 {
             let before = recorder.clone();
@@ -897,13 +986,10 @@ mod tests {
 
             // Fail before any value, after a partial row, and after exactly
             // the expected width. None may publish an incomplete row.
-            let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let values =
-                    (0..collected_before_panic)
-                        .map(f64::from)
-                        .chain(std::iter::once_with(|| {
-                            panic!("injected collection failure")
-                        }));
+            let interrupted = catch_unwind(AssertUnwindSafe(|| {
+                let values = (0..collected_before_panic)
+                    .map(f64::from)
+                    .chain(iter::once_with(|| panic!("injected collection failure")));
                 recorder.record(&chain, TraceStepOutcome::accepted(), values)
             }));
             assert!(interrupted.is_err());
@@ -933,6 +1019,26 @@ mod tests {
     #[test]
     fn chain_id_display_formats_raw_identifier() {
         assert_eq!(ChainId::new(42).to_string(), "42");
+    }
+
+    #[test]
+    fn trace_rejects_invalid_names_before_allocating_the_advertised_header() {
+        assert_eq!(
+            Trace::new(iter::repeat_n("", usize::MAX)).unwrap_err(),
+            TraceError::EmptyObservableName { index: 0 }
+        );
+        assert_eq!(
+            TraceRecorder::new(ChainId::new(0), iter::repeat_n("step", usize::MAX)).unwrap_err(),
+            TraceError::ReservedObservableName {
+                name: "step".to_owned()
+            }
+        );
+        assert_eq!(
+            Trace::new(iter::repeat_n("energy", usize::MAX)).unwrap_err(),
+            TraceError::DuplicateObservableName {
+                name: "energy".to_owned()
+            }
+        );
     }
 
     #[test]

@@ -2,7 +2,8 @@
 # Install just: https://github.com/casey/just
 # Usage: just <command> or just --list
 
-# Use bash with strict error handling for all recipes
+# Read the retained report pointer only when a recipe needs it.
+set lazy
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Prepare native source receipts and registry inputs before release provenance checks.
@@ -345,9 +346,13 @@ diagnostic-plots-data: validate-ising-example
 diagnostic-plots: notebook-sync diagnostic-plots-data
     uv run --locked --group dev --group notebook research-repo-tools notebooks execute notebooks/diagnostic_plots.ipynb
 
+# Tracked figures must use the example outputs and standard destination.
+_check-figure-inputs:
+    @if [[ -n "${MCMC_NOTEBOOK_OUTPUT_DIR+x}${MCMC_DIAGNOSTICS_PATH+x}${MCMC_TRACE_PATH+x}${MCMC_REPO_ROOT+x}" ]]; then echo "Unset notebook path overrides before regenerating tracked figures." >&2; exit 1; fi
+
 # Regenerate the analysis guide's rank and ESS figures from the notebook.
 [group('notebooks')]
-diagnostic-plots-figures: diagnostic-plots
+diagnostic-plots-figures: _check-figure-inputs diagnostic-plots
     cp target/notebooks/diagnostics/rank_overlays.png docs/assets/diagnostic_rank_overlays.png
     cp target/notebooks/diagnostics/ess_efficiency.png docs/assets/diagnostic_ess_efficiency.png
 
@@ -366,7 +371,7 @@ notebook-execute-slow:
 
 # Regenerate the tracked Ising figure from the example trace and notebook.
 [group('notebooks')]
-notebook-ising-figure: notebook-check
+notebook-ising-figure: _check-figure-inputs notebook-check
     cp target/notebooks/ising_energy_trace.png docs/assets/ising_energy_trace.png
 
 # Validate source notebook structure and native notebook Python without execution.
@@ -389,16 +394,22 @@ performance +args:
 performance-baseline tag:
     {{ _run }} research-repo-tools performance baseline tooling/benchmark.toml {{ quote(tag) }} {{ quote("markov-chain-monte-carlo-" + tag + "-criterion-baseline.tar.gz") }}
 
+# Only the exact v0.5.3 latest pointer selects the original build probe.
+latest_run := justfile_directory() / "docs/performance/runs/latest.json"
+latest_digest := if path_exists(latest_run) == "true" { sha256_file(latest_run) } else { "" }
+active_report := "tooling/performance-report.toml"
+retained_report := if latest_digest == "bcd3d5607b9a0eeb2ded59cd12ef82e2a9c9380886319317766ed76801fb3142" { "tooling/performance-report-v0.5.3.toml" } else { active_report }
+
 # Verify the active report and its retained run inventory without measuring.
 [group('validation')]
 performance-check:
-    uv run --locked --group dev research-repo-tools performance promote tooling/performance-report.toml --check
+    uv run --locked --group dev research-repo-tools performance promote {{ retained_report }} --check
 
 # Rebuild and promote the shared report from retained or explicitly saved evidence.
 [group('benchmarks and performance')]
 [positional-arguments]
 performance-doc *args: sync
-    uv run --locked --group dev research-repo-tools performance promote tooling/performance-report.toml "$@"
+    uv run --locked --group dev research-repo-tools performance promote {{ if args =~ '^(--check|--preview)?$' { retained_report } else { active_report } }} "$@"
 
 # Compare historical two-file GitHub Release assets without local benchmark runs.
 [group('benchmarks and performance')]
@@ -658,6 +669,11 @@ semgrep:
 semgrep-test:
     {{ rrt }} semgrep check-fixtures
 
+# Validate rule syntax with the locked scanner and Semgrep's rule-lint pack.
+[group('validation')]
+semgrep-validate:
+    {{ rrt }} semgrep validate
+
 # Install managed tools and verify system prerequisites.
 [group('build and setup')]
 setup: _ensure-jq
@@ -729,7 +745,7 @@ test-rust: test-rust-ci test-doc
 # Broad release-profile Rust CI bucket: lib unit and integration tests together.
 [group('tests and coverage')]
 test-rust-ci:
-    {{ _run }} cargo nextest run --locked --release --profile ci --all-features --lib --tests --verbose
+    {{ _run }} cargo nextest run --locked --release --profile ci --all-features --lib --tests --example ising_1d --verbose
 
 # Focused library unit tests for changed-surface validation.
 [group('tests and coverage')]

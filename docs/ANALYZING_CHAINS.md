@@ -122,7 +122,7 @@ warmup, observation loop, diagnostics, and exports. From the repository root, ru
 just example ising_1d
 ```
 
-The model has 50 spins `s_i` in `{-1, +1}`, open boundaries, zero external field, and coupling `J = 1`.
+This [one-dimensional Ising model](../REFERENCES.md#ref-29) has 50 spins `s_i` in `{-1, +1}`, open boundaries, zero external field, and coupling `J = 1`.
 The example runs a baseline at inverse temperature `beta = 0.5` and a colder case at `beta = 2`.
 Its energy is `H = -J * sum(s_i * s_(i+1))` over the 49 adjacent pairs, with target weight proportional to `exp(-beta * H)`.
 Each proposal flips one uniformly selected spin; applying the same flip undoes a rejection.
@@ -252,10 +252,16 @@ Fixed seeds support reproduction with pinned dependencies; the results illustrat
 | `just notebook-check` | Lint and execute both analysis notebooks |
 | `just diagnostic-plots-figures` | Regenerate the two tracked rank/ESS figures below |
 
+Before refreshing tracked figures, unset `MCMC_REPO_ROOT`, `MCMC_TRACE_PATH`, `MCMC_DIAGNOSTICS_PATH`, and `MCMC_NOTEBOOK_OUTPUT_DIR`.
+For custom inputs or destinations, execute the notebook directly. Leave path variables unset to use defaults.
+The notebooks reject empty or whitespace-only overrides before loading data or replacing outputs.
+An explicit `MCMC_TRACE_PATH` takes precedence over `MCMC_REPO_ROOT` in the Ising notebook.
+Keep input files separate from output figures and tables.
+
 The Ising example measures sequential production segments, including transitions, observations, recording, and running magnetization sums.
 Warmup, diagnostics, and export are excluded; allocations during observation and recording are included.
 ESS/second illustrates this timing contract; it varies with build profile and machine and is not benchmark evidence.
-The [example validator](../tooling/examples.toml) checks successful demonstration output through `just examples` and `just ci`.
+The [Ising example validator](../tooling/ising-example.toml) checks successful demonstration output through `just examples` and `just ci`.
 
 ## Original-chain ranks and prefix efficiency
 
@@ -382,9 +388,9 @@ The Ising example writes schema-2 `target/diagnostics.json` with exact draws, ra
 It retains seeds, starts, Ising parameters, proposal identity, warmup, cadence, original/used counts, RNG/crate versions, and estimator references.
 Its CSV columns are `run_id,observable,chain_id,draw,value`.
 
-The named build recipes capture source revision and dirty state; the report embeds the Cargo lockfile and declared Rust baseline.
-Retain the source checkout/diff for dirty builds: a version or revision alone cannot reconstruct local edits.
-Direct Cargo builds without the provenance environment values report null source provenance.
+Run `just validate-ising-example`, `just diagnostic-plots-data`, or `just examples` to capture the source revision and dirty state through
+`MCMC_SOURCE_REVISION` and `MCMC_SOURCE_DIRTY`. The report embeds the Cargo lockfile and declared Rust baseline. Retain the checkout and diff for dirty
+builds to reproduce local edits. Direct Cargo builds and `just example ising_1d` can report null source provenance when those variables are absent.
 The plotting notebook copies the exact input JSON and records its SHA-256 and plotting versions in `manifest.json`;
 the shared executor also records notebook/environment provenance.
 
@@ -424,8 +430,9 @@ Display/debug strings in exports are versioned evidence; use Rust variants for f
 A valid binary/count observable can have constant folded deviations and therefore no combined value.
 Whether a structurally constant observable belongs in an application gate remains caller policy.
 
-Exports retain original and retained counts.
-When Ising R-hat fails, half lengths and omitted-middle counts are null; original per-chain length is also null for unequal lengths or no chains.
+In the schema-1 Ising export, failed R-hat estimates have null half lengths and omitted-middle counts. The original per-chain length is also null for
+unequal lengths or no chains. Schema 2 preserves the original and retained draw counts, half lengths, and omitted-middle counts for every prefix,
+even when a diagnostic component is unavailable.
 Unavailable quantile MCSE leaves its exported point/interval fields null while preserving the separate indicator ESS result.
 
 See [`AutocorrelationError`][acf-errors], [`SplitRhatError`][rhat-errors], and [`MonteCarloError`][mc-errors] for complete failure contracts,

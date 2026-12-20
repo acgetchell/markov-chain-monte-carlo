@@ -1,16 +1,144 @@
 """ESS evidence integrity checks, independent of the historical oracle environment."""
 
 import hashlib
+import io
 import json
 import math
 import runpy
+import sys
 from copy import deepcopy
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
+
+
+@pytest.mark.parametrize(("payload", "reason"), [(b"{", "Expecting property name"), (b"[]", "must be an object"), (None, "required")])
+def test_combined_rhat_cli_reports_fixture_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], payload: bytes | None, reason: str
+) -> None:
+    cli = runpy.run_path(str(FIXTURES / "generate_combined_rhat.py"))["cli"]
+    path = tmp_path / "combined_rhat.json"
+    if payload is None:
+        payload = (FIXTURES / path.name).read_bytes()
+        monkeypatch.setattr(cli.__globals__["platform"], "python_version", lambda: "0.0.0")
+    path.write_bytes(payload)
+    monkeypatch.setitem(cli.__globals__, "FIXTURE", path)
+    monkeypatch.setattr(sys, "argv", ["generate_combined_rhat.py"])
+    assert cli() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(path) in captured.err
+    assert reason in captured.err
+    assert "Traceback" not in captured.err
+    assert path.read_bytes() == payload
+
+
+def test_combined_rhat_rejects_unrecognized_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["generate_combined_rhat.py", "--emit"])
+    with pytest.raises(SystemExit, match="takes no arguments"):
+        runpy.run_path(str(FIXTURES / "generate_combined_rhat.py"), run_name="__main__")
+
+
+@pytest.mark.parametrize("arguments", [["--unknown"], ["--emit", "extra"]])
+def test_ess_cli_rejects_unrecognized_arguments_before_oracle(
+    arguments: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["generate_ess.py", *arguments])
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(FIXTURES / "generate_ess.py"), run_name="__main__")
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "generate_ess.py: Use no arguments or --emit\n"
+
+
+@pytest.mark.parametrize("script", ["generate_ess.py", "generate_diagnostic_plots.py"])
+def test_missing_oracle_metadata_reports_the_package(script: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    cli = runpy.run_path(str(FIXTURES / script))["cli"]
+
+    def missing_metadata(name: str) -> str:
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(sys, "argv", [script])
+    monkeypatch.setattr(cli.__globals__["platform"], "python_version", lambda: "3.13.7")
+    monkeypatch.setitem(cli.__globals__, "version", missing_metadata)
+    assert cli() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(f"{script}: ")
+    assert "arviz" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("generator", ["ess", "diagnostic_plots"])
+def test_json_emit_preserves_lf_under_crlf_translation(generator: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = f"generate_{generator}.py"
+    main = runpy.run_path(str(FIXTURES / script))["main"]
+    namespace = main.__globals__
+    pins = {"python": "3.13.7", "arviz": "0.22.0", "numpy": "2.2.6", "scipy": "1.16.2"}
+    monkeypatch.setattr(namespace["platform"], "python_version", lambda: pins["python"])
+    monkeypatch.setitem(namespace, "version", lambda name: pins[name])
+    monkeypatch.setitem(namespace, "inputs", list)
+    monkeypatch.setitem(namespace, "fixture", lambda: {"cases": []})
+    monkeypatch.setattr(sys, "argv", [script, "--emit"])
+    with io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\r\n") as output:
+        with monkeypatch.context() as redirect:
+            redirect.setattr(sys, "stdout", output)
+            main()
+        output.flush()
+        data = output.buffer.getvalue()
+    assert json.loads(data)["cases"] == []
+    assert data.endswith(b"\n")
+    assert b"\r" not in data
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_ess_rejects_metric_inventory_before_oracle(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, extra: bool) -> None:
+    verify = runpy.run_path(str(FIXTURES / "generate_ess.py"))["verify_fixture"]
+    retained = json.loads((FIXTURES / "ess.json").read_bytes())
+    metrics = retained["cases"][-1]["reference"]
+    if extra:
+        metrics["unknown"] = 1
+    else:
+        del metrics["q95_value"]
+    monkeypatch.setitem(verify.__globals__, "references", lambda _chains: pytest.fail("oracle called"))
+    with pytest.raises(ValueError, match="reference metric inventory"):
+        verify(retained)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("change", ["root", "missing", "float_count", "bad_metrics"])
+def test_saved_plot_fixture_fails_before_oracle(change: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    cli = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))["cli"]
+    namespace = cli.__globals__
+    retained = json.loads((FIXTURES / "diagnostic_plots.json").read_bytes())
+    prefix = retained["cases"][-1]["prefixes"][-1]
+    if change == "root":
+        retained = []
+    elif change == "missing":
+        del prefix["ranks"]
+    elif change == "float_count":
+        prefix["draws_per_chain"] = float(prefix["draws_per_chain"])
+    else:
+        prefix["estimates"] = None
+    path = tmp_path / "diagnostic_plots.json"
+    original = json.dumps(retained).encode("utf-8")
+    path.write_bytes(original)
+    monkeypatch.setitem(namespace, "FIXTURES", tmp_path)
+    monkeypatch.setitem(namespace, "fixture", lambda: pytest.fail("oracle called"))
+    monkeypatch.setattr(namespace["platform"], "python_version", lambda: namespace["VERSIONS"]["python"])
+    monkeypatch.setitem(namespace, "version", lambda name: namespace["VERSIONS"][name])
+    monkeypatch.setattr(sys, "argv", ["generate_diagnostic_plots.py"])
+    assert cli() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(path) in captured.err
+    assert "Traceback" not in captured.err
+    assert path.read_bytes() == original
 
 
 def test_combined_rhat_retains_all_nine_regimes_without_mutation() -> None:
@@ -118,7 +246,7 @@ def test_accepted_cases_do_not_alias_mutable_json(script: str, parser: str) -> N
     assert isinstance(parsed[0].chains[0], tuple)
 
 
-@pytest.mark.parametrize("contents", [None, b"{broken JSON"])
+@pytest.mark.parametrize("contents", [None, b"{broken JSON", b"\xffnot utf-8"])
 def test_plot_cli_reports_input_errors_on_stderr(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], contents: bytes | None
 ) -> None:
@@ -140,7 +268,11 @@ def test_plot_cli_reports_input_errors_on_stderr(
         assert repr(str(report)) in captured.err
         assert not report.exists()
     else:
-        assert "Expecting property name" in captured.err
+        assert str(report) in captured.err
+        if contents == b"{broken JSON":
+            assert "Expecting property name" in captured.err
+        else:
+            assert "decode" in captured.err
         assert report.read_bytes() == contents
 
 
@@ -222,6 +354,33 @@ def test_plot_fixture_uses_the_accepted_ess_inputs_before_calling_oracles(monkey
         namespace["fixture"]()
 
 
+@pytest.mark.parametrize("arguments", [[], ["--emit"]])
+@pytest.mark.parametrize("invalid", [True, None, "bad JSON"])
+def test_plot_cli_names_bad_retained_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], arguments: list[str], invalid: object
+) -> None:
+    cli = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))["cli"]
+    namespace = cli.__globals__
+    source = json.loads((FIXTURES / "ess.json").read_bytes())
+    source["cases"][-1]["chains"][0][0] = invalid
+    path = tmp_path / "ess.json"
+    data = b"{" if invalid == "bad JSON" else json.dumps(source).encode("utf-8")
+    path.write_bytes(data)
+    (tmp_path / "diagnostic_plots.json").write_bytes((FIXTURES / "diagnostic_plots.json").read_bytes())
+    monkeypatch.setitem(namespace, "FIXTURES", tmp_path)
+    monkeypatch.setitem(namespace, "reference", lambda _chains: pytest.fail("oracle called"))
+    monkeypatch.setattr(namespace["platform"], "python_version", lambda: namespace["VERSIONS"]["python"])
+    monkeypatch.setitem(namespace, "version", lambda name: namespace["VERSIONS"][name])
+    monkeypatch.setattr(sys, "argv", ["generate_diagnostic_plots.py", *arguments])
+    assert cli() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(path) in captured.err
+    assert "diagnostic_plots.json" not in captured.err
+    assert "Traceback" not in captured.err
+    assert path.read_bytes() == data
+
+
 @pytest.mark.parametrize("case_name", ["independent", "counts"])
 def test_plot_fixture_rejects_short_selected_cases_before_any_oracle(
     case_name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -243,6 +402,7 @@ def test_plot_fixture_preserves_exact_prefix_inputs_and_evidence(draw_count: int
     namespace = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))
     source = json.loads((FIXTURES / "ess.json").read_bytes())
     saved = json.loads((FIXTURES / "diagnostic_plots.json").read_bytes())
+    assert saved["reference"]["source_sha256"] == hashlib.sha256((FIXTURES / "ess.json").read_bytes()).hexdigest()
     originals = {case["name"]: case["chains"] for case in source["cases"]}
     for case in source["cases"]:
         if case["name"] in namespace["CASE_NAMES"]:
@@ -429,6 +589,63 @@ def report_verifier(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[str, Any
     return verify, report
 
 
+@pytest.mark.parametrize("metric", ["mean_mcse", "q05_mcse", "mean_ess", "tail_ess"])
+@pytest.mark.parametrize("value", [0.0, -1e-14])
+def test_positive_report_metrics_cannot_cross_zero_within_tolerance(metric: str, value: float) -> None:
+    verify = runpy.run_path(str(FIXTURES / "generate_diagnostic_plots.py"))["verify_report_metric"]
+    oracle = {"estimates": {metric: 1e-14}, "unavailable": {}}
+    verify({"status": "estimated", "value": 1e-14}, oracle, metric, "tiny")
+    with pytest.raises(ValueError, match=rf"tiny {metric}.*positive"):
+        verify({"status": "estimated", "value": value}, oracle, metric, "tiny")
+
+
+@pytest.mark.parametrize("kind", ["run", "chain", "rank"])
+@pytest.mark.parametrize("invalid", [None, False, 1, "", "  ", [], "missing"])
+def test_exported_report_requires_string_identities_before_oracle(
+    report_verifier: tuple[Any, dict[str, Any]], monkeypatch: pytest.MonkeyPatch, kind: str, invalid: object
+) -> None:
+    verify, report = report_verifier
+    monkeypatch.setitem(verify.__globals__, "reference", lambda _chains: pytest.fail("oracle called"))
+    run = report["runs"][0]
+    row = {"run": run, "chain": run["chains"][0], "rank": run["prefixes"][-1]["ranks"][0]}[kind]
+    key = "run_id" if kind == "run" else "chain_id"
+    if invalid == "missing":
+        del row[key]
+    else:
+        row[key] = invalid
+    with pytest.raises(ValueError, match=key):
+        verify(report)
+
+
+def test_exported_report_rejects_pooled_label_even_when_ranks_agree(report_verifier: tuple[Any, dict[str, Any]]) -> None:
+    verify, report = report_verifier
+    run = report["runs"][0]
+    run["chains"][0]["chain_id"] = " pooled reference "
+    for prefix in run["prefixes"]:
+        prefix["ranks"][0]["chain_id"] = " pooled reference "
+    with pytest.raises(ValueError, match="chain_id"):
+        verify(report)
+
+
+def test_report_tail_cannot_substitute_boolean_for_one(report_verifier: tuple[Any, dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    verify, report = report_verifier
+    reference = verify.__globals__["reference"]
+
+    def unit_lower_ess(chains: list[list[float]]) -> dict[str, Any]:
+        oracle: dict[str, Any] = reference(chains)
+        oracle["estimates"]["q05_ess"] = 1.0
+        oracle["estimates"]["tail_ess"] = 1.0
+        return oracle
+
+    monkeypatch.setitem(verify.__globals__, "reference", unit_lower_ess)
+    prefix = report["runs"][0]["prefixes"][0]
+    prefix["quantiles"][0]["ess"]["estimate"]["value"] = 1.0
+    prefix["ess"]["tail"]["estimate"]["value"] = 1.0
+    prefix["ess"]["tail"]["lower"]["estimate"]["value"] = True
+    with pytest.raises(ValueError, match=r"lower tail ESS.*finite number"):
+        verify(report)
+
+
 def test_exported_report_verification_checks_every_prefix(report_verifier: tuple[Any, dict[str, Any]], capsys: pytest.CaptureFixture[str]) -> None:
     verify, report = report_verifier
     before = deepcopy(report)
@@ -472,8 +689,34 @@ def test_exported_report_rejects_boolean_in_place_of_rank_one(report_verifier: t
         verify(report)
 
 
+@pytest.mark.parametrize("scenario", ["  ", "first\nsecond", 1, False, None])
+def test_plot_report_rejects_invalid_scenario_before_verifying_any_run(
+    report_verifier: tuple[Any, dict[str, Any]], capsys: pytest.CaptureFixture[str], scenario: object
+) -> None:
+    verify, report = report_verifier
+    second = deepcopy(report["runs"][0])
+    second.update(run_id="second", scenario=scenario)
+    report["runs"].append(second)
+    with pytest.raises(ValueError, match="invalid scenario"):
+        verify(report)
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize(
-    "corruption", [None, "root_list", "root_null", "run_null", "missing_id", "unhashable_id", "chains_null", "missing_metric", "metric_null", "huge_draw"]
+    "corruption",
+    [
+        None,
+        "root_list",
+        "root_null",
+        "run_null",
+        "missing_id",
+        "unhashable_id",
+        "missing_scenario",
+        "chains_null",
+        "missing_metric",
+        "metric_null",
+        "huge_draw",
+    ],
 )
 def test_plot_report_cli_handles_json_structures(
     report_verifier: tuple[Any, dict[str, Any]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], corruption: str | None
@@ -497,6 +740,8 @@ def test_plot_report_cli_handles_json_structures(
         del run["run_id"]
     elif corruption == "unhashable_id":
         run["run_id"] = []
+    elif corruption == "missing_scenario":
+        del run["scenario"]
     elif corruption == "chains_null":
         run["chains"] = None
     elif corruption == "missing_metric":

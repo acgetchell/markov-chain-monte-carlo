@@ -471,7 +471,7 @@ fn bench_thinned_sampler_runs(
                         let retained = sampler
                             .run_with_thinning(black_box(BULK_STEPS), thin)
                             .or_abort("thinned by-value sampler run");
-                        black_box(retained.len());
+                        black_box(retained.as_slice());
                     });
                 },
             );
@@ -500,7 +500,7 @@ fn bench_thinned_sampler_runs(
                         let retained = sampler
                             .run_mut_with_thinning(black_box(BULK_STEPS), thin)
                             .or_abort("thinned in-place sampler run");
-                        black_box(retained.len());
+                        black_box(retained.as_slice());
                     });
                 },
             );
@@ -529,7 +529,7 @@ fn bench_thinned_sampler_runs(
                         let retained = sampler
                             .run_delayed_with_thinning(black_box(BULK_STEPS), thin)
                             .or_abort("thinned delayed sampler run");
-                        black_box(retained.len());
+                        black_box(retained.as_slice());
                     });
                 },
             );

@@ -55,7 +55,7 @@ impl Eq for DelayedCommitLogProbMismatch {}
 pub enum McmcError {
     /// Target returned NaN log-probability for the initial state.
     NanInitialLogProb,
-    /// Target returned NaN log-probability for a proposed state.
+    /// The proposed log-probability is NaN, whether evaluated by the target or a delayed plan.
     NanProposedLogProb,
     /// Proposal returned NaN log q-ratio.
     NanLogQRatio,
@@ -92,7 +92,7 @@ pub enum McmcError {
     ///
     /// Positive-infinite target scores are unsupported; see [`McmcError`].
     InfiniteInitialLogProb,
-    /// Target returned +∞ log-probability for a proposed state.
+    /// The proposed log-probability is +∞, whether evaluated by the target or a delayed plan.
     ///
     /// Positive-infinite target scores are unsupported; see [`McmcError`].
     InfiniteProposedLogProb,
@@ -134,10 +134,7 @@ impl fmt::Display for McmcError {
                 )
             }
             Self::NanProposedLogProb => {
-                write!(
-                    f,
-                    "target returned NaN log-probability for a proposed state"
-                )
+                write!(f, "proposed log-probability is NaN")
             }
             Self::NanLogQRatio => write!(f, "proposal returned NaN log q-ratio"),
             Self::NanReplacementLogProb => {
@@ -182,10 +179,7 @@ impl fmt::Display for McmcError {
                 )
             }
             Self::InfiniteProposedLogProb => {
-                write!(
-                    f,
-                    "target returned +inf log-probability for a proposed state"
-                )
+                write!(f, "proposed log-probability is +inf")
             }
             Self::InfiniteLogQRatio => write!(f, "proposal returned +inf log q-ratio"),
             Self::InfiniteReplacementLogProb => {
@@ -232,7 +226,7 @@ mod tests {
             ),
             (
                 McmcError::NanProposedLogProb,
-                "target returned NaN log-probability for a proposed state",
+                "proposed log-probability is NaN",
             ),
             (McmcError::NanLogQRatio, "proposal returned NaN log q-ratio"),
             (
@@ -265,7 +259,7 @@ mod tests {
             ),
             (
                 McmcError::InfiniteProposedLogProb,
-                "target returned +inf log-probability for a proposed state",
+                "proposed log-probability is +inf",
             ),
             (
                 McmcError::InfiniteLogQRatio,

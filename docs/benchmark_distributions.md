@@ -32,7 +32,8 @@ Its log weight is `-x^2/18 - x/2 - y^2 exp(-x)/2`; omitting `-x/2` would change 
 
 For the mixture, the independent sign adds variance `25` to the unit Gaussian variance in `X`. For the banana, centering the quadratic term gives zero
 mean, and `Var(Y) = 1 + 0.03^2 (2 * 100^2) = 19`. Its covariance is diagonal even though the coordinates are dependent. The positive bend is part of this
-preset's definition; other banana conventions can reverse the bend or choose different scales.
+preset's definition. Reflecting the second coordinate of the moderately twisted Gaussian in
+[Haario, Saksman, and Tamminen, §5.1](../REFERENCES.md#ref-28) gives this sign convention.
 
 The normalization integrals of `exp(log_prob)` are `pi/10` (Rosenbrock), `6 pi` (funnel), `2 pi` (mixture, including its equal mixture weights), and `20 pi`
 (banana). The constructions also describe independent reference sampling if callers supply their own normal random variates.

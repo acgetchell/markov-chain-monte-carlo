@@ -7,17 +7,51 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-from research_repo_tools.cli import main
 from research_repo_tools.process import run_command
+from research_repo_tools.semgrep_tool import verify
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_published_setup_selects_the_declared_scanner(capsys: pytest.CaptureFixture[str]) -> None:
-    """Shared setup verifies the locked native scanner without a local override."""
-    assert main(["--root", str(ROOT), "semgrep", "setup"]) == 0
+def test_semgrep_telemetry_exports_and_propagates_locally(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the installed scanner and its own OpenTelemetry family without a network exporter."""
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+    from semgrep.telemetry import Telemetry
+
+    monkeypatch.setenv("SEMGREP_DEPLOYMENT_ENV", "test")
+    telemetry = Telemetry()
+    telemetry.configure(enabled=False, trace_endpoint=None)
+    assert telemetry.resource is not None
+    provider = TracerProvider(resource=telemetry.resource, shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    try:
+        carrier: dict[str, str] = {}
+        propagator = TraceContextTextMapPropagator()
+        with provider.get_tracer("consumer").start_as_current_span("fixture") as span:
+            expected = span.get_span_context()
+            assert expected.is_valid
+            assert telemetry.get_trace_id() == expected.trace_id
+            propagator.inject(carrier)
+        restored = trace.get_current_span(propagator.extract(carrier)).get_span_context()
+        assert restored.trace_id == expected.trace_id
+        assert restored.span_id == expected.span_id
+        (exported,) = exporter.get_finished_spans()
+        assert exported.context == expected
+    finally:
+        provider.shutdown()
+
+
+def test_published_verifier_selects_the_declared_scanner() -> None:
+    """Match the installed scanner and native executable against the project lock."""
+    scanner = verify(ROOT)
     expected = Path(sysconfig.get_path("scripts")) / ("semgrep.exe" if os.name == "nt" else "semgrep")
-    assert f"Semgrep {version('semgrep')}: {expected}" in capsys.readouterr().out
+    assert scanner.path.samefile(expected)
+    assert scanner.version == version("semgrep")
 
 
 @pytest.mark.parametrize(

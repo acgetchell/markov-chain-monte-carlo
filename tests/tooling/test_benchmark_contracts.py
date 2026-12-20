@@ -1,5 +1,6 @@
 """MCMC workload lifecycles and declared measurement policy."""
 
+import json
 import re
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ from pathlib import Path
 import pytest
 from research_repo_tools import performance_release
 from research_repo_tools.common_measurement import CompleteMeasurementPlan, DiscoveryPolicy
+from research_repo_tools.complete_runs import UniformCount
+from research_repo_tools.host_metadata import capture_host
 from research_repo_tools.just_inspect import dry_run
 from research_repo_tools.measurement import MeasurementConfig, load_measurement
 from research_repo_tools.performance_release import load_performance_release
@@ -70,13 +73,30 @@ def test_steady_state_contracts_construct_fixtures_before_timing() -> None:
             assert marker in setup, f"{name}: {marker} must remain outside the timed loop"
 
 
+def _uses_fresh_batch_setup(block: str) -> bool:
+    compact = "".join(block.split())
+    setup, separator, timed = compact.partition(",|(")
+    return (
+        separator != ""
+        and setup.endswith("b.iter_batched(||(scalar_chain(&target),StdRng::seed_from_u64(SEED))")
+        and "scalar_chain(" not in timed
+        and "StdRng::seed_from_u64(" not in timed
+    )
+
+
 def test_fresh_batch_contracts_use_criterion_batch_setup() -> None:
     source = BENCHMARK_HARNESS.read_text(encoding="utf-8")
-
     for name in FRESH_BATCH_BENCHMARKS:
-        block = _benchmark_block(source, name)
-        assert "b.iter_batched(" in block, name
-        assert "StdRng::seed_from_u64(SEED)" in block, name
+        assert _uses_fresh_batch_setup(_benchmark_block(source, name)), name
+
+
+@pytest.mark.parametrize("setup", ["scalar_chain(&target)", "StdRng::seed_from_u64(SEED)"])
+def test_fresh_batch_rejects_setup_in_the_timed_closure(setup: str) -> None:
+    block = "b.iter_batched(|| (scalar_chain(&target), StdRng::seed_from_u64(SEED)), |(chain, rng)| { run(chain, rng) }, BatchSize::SmallInput)"
+    assert _uses_fresh_batch_setup(block)
+    moved = block.replace(setup, "()").replace("run(chain, rng)", f"{setup}; run(chain, rng)")
+    assert not _uses_fresh_batch_setup(moved)
+    assert not _uses_fresh_batch_setup(block.replace("run(chain, rng)", f"{setup}; run(chain, rng)"))
 
 
 def test_measurement_configuration_preserves_the_release_signal() -> None:
@@ -90,6 +110,33 @@ def test_measurement_configuration_preserves_the_release_signal() -> None:
     assert config.harness == ("benches/stepping.rs",)
     assert config.compatible == ("context.os", "context.architecture", "context.cpu")
     assert dict(config.context) == {"suite": "stepping", "scope": "release-signal"}
+
+
+def test_cargo_build_probe_runs_from_an_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both declarations must work with the installed CLI from a directory containing only Cargo.toml."""
+    local = load_measurement(REPO_ROOT, "tooling/benchmark.toml")
+    scheduled = load_measurement(REPO_ROOT, "tooling/measurement-release-signal.toml")
+    assert isinstance(local, MeasurementConfig)
+    assert isinstance(scheduled, SuiteMeasurementPlan)
+    release = scheduled.suites[0].measurement.measurement
+    probe = dict(release.probes)["build-policy"]
+    assert probe == dict(local.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
+    assert {"context.tool.build-policy", "context.tool.criterion"} <= set(release.compatible)
+    shutil.copyfile(REPO_ROOT / "Cargo.toml", tmp_path / "Cargo.toml")
+
+    def observe(lto: str) -> str:
+        monkeypatch.setenv("CARGO_PROFILE_BENCH_LTO", lto)
+        host = capture_host(tmp_path, probes=(("build-policy", probe),))
+        result = dict(host.tools)["build-policy"]
+        assert result is not None
+        record = json.loads(result)
+        assert record["schema"] == "research-repo-tools/cargo-build-fingerprint/v1"
+        digest = record["environment_sha256"]
+        assert isinstance(digest, str)
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)
+        return digest
+
+    assert observe("thin") != observe("fat")
 
 
 def test_complete_release_declaration_covers_every_native_workload() -> None:
@@ -121,7 +168,7 @@ def test_complete_release_declaration_covers_every_native_workload() -> None:
     for phase in (plan.baseline, plan.current):
         assert isinstance(phase.policy, DiscoveryPolicy)
         assert set(phase.policy.discovery.required) == expected
-        assert phase.policy.sample_count == 100
+        assert phase.policy.sampling == UniformCount(100)
         assert phase.policy.statistics == ("mean", "median")
         assert phase.policy.confidence_level == 0.95
         assert phase.command == ("cargo", "bench", "--locked", "--bench", "stepping", "--", "--save-baseline=retained", "--noplot")
@@ -140,13 +187,13 @@ def test_complete_release_declaration_covers_every_native_workload() -> None:
 
 def test_preparation_infers_both_releases_from_package_and_published_history(monkeypatch: pytest.MonkeyPatch) -> None:
     workflow = load_performance_release(REPO_ROOT, "tooling/performance-release.toml")
-    assert (workflow.mode, workflow.order, workflow.current, workflow.baseline) == ("infer-release", "published", None, None)
+    assert (workflow.selection, workflow.order) == ("infer-release", "published")
     monkeypatch.setattr(performance_release, "read_package_info", lambda _root: PackageInfo("markov-chain-monte-carlo", "0.5.3"))
     # Out-of-order input proves selection comes from publication chronology.
     releases = (PublishedRelease("v0.5.2", datetime(2026, 10, 28, tzinfo=UTC)), PublishedRelease("v0.5.1", datetime(2026, 10, 21, tzinfo=UTC)))
     monkeypatch.setattr(performance_release, "published_releases", lambda _root, **_kwargs: tuple(reversed(releases)))
     pair, working_tree = performance_release.select_measurement_pair(
-        REPO_ROOT, workflow.measurement, repository=workflow.repository, mode=workflow.mode, order=workflow.order
+        REPO_ROOT, workflow.measurement, repository=workflow.repository, selection=workflow.selection, order=workflow.order
     )
     assert (pair.current, pair.baseline, working_tree) == ("v0.5.3", "v0.5.2", True)
 

@@ -33,7 +33,7 @@ pub trait Observable<S> {
     fn observe(&mut self, state: &S) -> Self::Output;
 }
 
-impl<S, O, F: FnMut(&S) -> O> Observable<S> for F {
+impl<S, O, F: FnMut(&S) -> O + ?Sized> Observable<S> for F {
     type Output = O;
 
     fn observe(&mut self, state: &S) -> Self::Output {
@@ -74,7 +74,7 @@ pub trait TryObservable<S> {
     fn try_observe(&mut self, state: &S) -> Result<Self::Output, Self::Error>;
 }
 
-impl<S, O, E, F: FnMut(&S) -> Result<O, E>> TryObservable<S> for F {
+impl<S, O, E, F: FnMut(&S) -> Result<O, E> + ?Sized> TryObservable<S> for F {
     type Output = O;
     type Error = E;
 
@@ -471,6 +471,8 @@ mod tests {
         let step = Error::Step(MeasurementError::Domain);
         let observation = Error::Observation(MeasurementError::Domain);
 
+        assert!(step.source().unwrap().is::<MeasurementError>());
+        assert!(observation.source().unwrap().is::<MeasurementError>());
         assert_eq!(
             step.source().map(ToString::to_string),
             Some("domain-specific measurement failed".to_owned())
@@ -512,6 +514,7 @@ mod tests {
             Error::Observation(MeasurementError::Domain),
             Error::Accumulation(MeasurementError::Domain),
         ] {
+            assert!(err.source().unwrap().is::<MeasurementError>());
             assert_eq!(
                 err.source().map(ToString::to_string),
                 Some("domain-specific measurement failed".to_owned())

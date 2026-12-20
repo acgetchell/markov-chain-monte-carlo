@@ -178,12 +178,12 @@ fn invalid_inputs_are_separate_from_unavailable_components() {
     assert_invalid_input(
         &[],
         |error| matches!(error, SplitRhatError::InsufficientChains { count: 0, .. }),
-        "split R-hat needs at least two original chains, got 0",
+        "at least two original chains are required, got 0",
     );
     assert_invalid_input(
         &[&good],
         |error| matches!(error, SplitRhatError::InsufficientChains { count: 1, .. }),
-        "split R-hat needs at least two original chains, got 1",
+        "at least two original chains are required, got 1",
     );
     assert_invalid_input(
         &[&good, &[0.0; 3]],

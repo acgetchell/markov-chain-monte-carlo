@@ -16,7 +16,7 @@ import platform
 import runpy
 import sys
 from dataclasses import dataclass
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, assert_never
 
@@ -98,17 +98,32 @@ def reference(chains: list[list[float]]) -> dict[str, Any]:
     }
 
 
+class EssInputError(ValueError):
+    """The retained ESS source could not supply plot inputs."""
+
+
+class EssDrawTypeError(TypeError):
+    """An ESS draw or reference has an invalid type."""
+
+
 def fixture() -> dict[str, Any]:
     """Reuse retained exact inputs; independently rerank and recompute each prefix."""
     source_path = FIXTURES / "ess.json"
     source_bytes = source_path.read_bytes()
-    source = ESS["parse_fixture"](json.loads(source_bytes))
+    try:
+        source = ESS["parse_fixture"](json.loads(source_bytes))
+    except TypeError as error:
+        message = f"{source_path}: {error}"
+        raise EssDrawTypeError(message) from error
+    except ValueError as error:
+        message = f"{source_path}: {error}"
+        raise EssInputError(message) from error
     selected = tuple((name, next(case.chains for case in source if case.name == name)) for name in CASE_NAMES)
     minimum_draws = max(PREFIXES)
     for name, chains in selected:
         if any(len(chain) < minimum_draws for chain in chains):
-            message = f"{name}: plot prefixes require at least {minimum_draws} draws per chain"
-            raise ValueError(message)
+            message = f"{source_path}: {name}: plot prefixes require at least {minimum_draws} draws per chain"
+            raise EssInputError(message)
     cases = []
     for name, original in selected:
         cases.append(
@@ -161,16 +176,40 @@ def matches_ranks(observed: object, expected: list[list[float]]) -> bool:
     )
 
 
-def verify_fixture(saved: dict[str, Any]) -> None:
-    """Keep provenance, case/prefix inventories, ranks, errors, and metrics fixed."""
-    expected = fixture()
-    if saved["reference"] != expected["reference"] or [case["name"] for case in saved["cases"]] != list(CASE_NAMES):
+def parse_plot_cases(saved: object) -> list[dict[str, Any]]:
+    """Check case, prefix and metric inventories before comparing numeric results."""
+    cases = saved.get("cases") if isinstance(saved, dict) and isinstance(saved.get("reference"), dict) else None
+    if not isinstance(cases, list) or not all(isinstance(case, dict) for case in cases) or [case.get("name") for case in cases] != list(CASE_NAMES):
         message = "Plot fixture provenance or case inventory changed"
         raise ValueError(message)
-    for case, fresh in zip(saved["cases"], expected["cases"], strict=True):
-        if [prefix["draws_per_chain"] for prefix in case["prefixes"]] != list(PREFIXES):
+    for case in cases:
+        prefixes = case.get("prefixes")
+        if not isinstance(prefixes, list) or len(prefixes) != len(PREFIXES):
             message = "Plot fixture prefix inventory changed"
             raise ValueError(message)
+        for prefix, length in zip(prefixes, PREFIXES, strict=True):
+            count = prefix.get("draws_per_chain") if isinstance(prefix, dict) else None
+            if not isinstance(count, int) or isinstance(count, bool) or count != length:
+                message = "Plot fixture prefix inventory changed"
+                raise ValueError(message)
+            if (
+                not isinstance(prefix.get("ranks"), list)
+                or not all(isinstance(prefix.get(key), dict) for key in ("estimates", "unavailable", "intervals"))
+                or prefix["estimates"].keys() != ESS["METRICS"]
+            ):
+                message = f"{case['name']}: rank, availability, or metric inventory changed"
+                raise ValueError(message)
+    return cases
+
+
+def verify_fixture(saved: dict[str, Any]) -> None:
+    """Keep provenance, case/prefix inventories, ranks, errors, and metrics fixed."""
+    cases = parse_plot_cases(saved)
+    expected = fixture()
+    if saved["reference"] != expected["reference"]:
+        message = "Plot fixture provenance or case inventory changed"
+        raise ValueError(message)
+    for case, fresh in zip(cases, expected["cases"], strict=True):
         for prefix, oracle in zip(case["prefixes"], fresh["prefixes"], strict=True):
             if (
                 not matches_ranks(prefix["ranks"], oracle["ranks"])
@@ -192,8 +231,17 @@ def verify_fixture(saved: dict[str, Any]) -> None:
         sys.stdout.write(f"Verified prefixes for {case['name']}\n")
 
 
+def report_label(row: object, field: str) -> str:
+    """Check printable labels before comparing identities or reporting success."""
+    value = row.get(field) if isinstance(row, dict) else None
+    if not isinstance(value, str) or not value.strip() or not value.isprintable() or (field == "chain_id" and value.strip() == "pooled reference"):
+        message = f"invalid plot report structure (invalid {field})"
+        raise ValueError(message)
+    return value
+
+
 def verify_report_inventory(report: dict[str, Any]) -> None:
-    """Require a complete, supported report before any oracle comparison."""
+    """Check conventions, run and chain identities, draws and prefix inventories."""
     conventions = {
         "schema_version": 2,
         "workflow": "rank_ess_efficiency_v1",
@@ -212,12 +260,14 @@ def verify_report_inventory(report: dict[str, Any]) -> None:
         message = "Report prefix inventory must be unique and increasing"
         raise ValueError(message)
     runs = report.get("runs")
-    if not isinstance(runs, list) or not runs or len({run["run_id"] for run in runs}) != len(runs):
+    if not isinstance(runs, list) or not runs or len({report_label(run, "run_id") for run in runs}) != len(runs):
         message = "Report requires nonempty uniquely identified runs"
         raise ValueError(message)
     for run in runs:
+        report_label(run, "scenario")
         chains = run["chains"]
-        if len(chains) < 2 or run["chain_identity"] != "original_unsplit" or len({chain["chain_id"] for chain in chains}) != len(chains):
+        identities = [report_label(chain, "chain_id") for chain in chains]
+        if len(chains) < 2 or run["chain_identity"] != "original_unsplit" or len(set(identities)) != len(chains):
             message = "Report requires distinct original chains"
             raise ValueError(message)
         if any(len(chain["draws"]) != lengths[-1] for chain in chains) or any(
@@ -229,7 +279,7 @@ def verify_report_inventory(report: dict[str, Any]) -> None:
             message = "Run prefix inventory disagrees with report"
             raise ValueError(message)
         for prefix in run["prefixes"]:
-            if [row["chain_id"] for row in prefix["ranks"]] != [chain["chain_id"] for chain in chains]:
+            if [report_label(row, "chain_id") for row in prefix["ranks"]] != identities:
                 message = "Rank rows do not preserve original chain identity"
                 raise ValueError(message)
             if [quantile["probability"] for quantile in prefix["quantiles"]] != [probability for _, probability in ESS["QUANTILES"]]:
@@ -248,6 +298,9 @@ def verify_report_metric(result: object, oracle: dict[str, Any], metric: str, co
     elif isinstance(parsed, _Estimated):
         if expected_error is not None:
             message = f"{context} {metric}: unavailable reason disagrees"
+            raise ValueError(message)
+        if parsed.value <= 0:
+            message = f"{context} {metric}: available ESS and MCSE must be positive"
             raise ValueError(message)
         check_number(parsed.value, oracle["estimates"][metric], f"{context} {metric}")
     else:
@@ -288,7 +341,10 @@ def verify_report(report: dict[str, Any]) -> None:
             for metric, result in metrics.items():
                 verify_report_metric(result, oracle, metric, f"{run['scenario']} prefix {length}")
             for label, component in (("q05", "lower"), ("q95", "upper")):
-                if prefix["ess"]["tail"][component]["estimate"] != metrics[f"{label}_ess"]:
+                result = prefix["ess"]["tail"][component]["estimate"]
+                # Validate each duplicate independently because True compares equal to 1.
+                parse_estimate(result, f"{run['scenario']} prefix {length} {component} tail ESS")
+                if result != metrics[f"{label}_ess"]:
                     message = f"{run['scenario']} prefix {length}: tail component disagrees with quantile ESS"
                     raise ValueError(message)
         sys.stdout.write(f"Verified exported ranks and precision: {run['scenario']}\n")
@@ -296,9 +352,8 @@ def verify_report(report: dict[str, Any]) -> None:
 
 def verify_report_file(path: Path) -> None:
     """Normalize malformed JSON report structures at the external input boundary."""
-    report = json.loads(path.read_bytes())
     try:
-        verify_report(report)
+        verify_report(json.loads(path.read_bytes()))
     except ValueError as error:
         message = f"{path}: {error}"
         raise ValueError(message) from error
@@ -313,11 +368,18 @@ def main() -> None:
         message = "Plot oracle requires Python 3.13.7, ArviZ 0.22.0, NumPy 2.2.6, SciPy 1.16.2"
         raise ValueError(message)
     if sys.argv[1:] == ["--emit"]:
-        sys.stdout.write(json.dumps(fixture(), indent=2, allow_nan=False) + "\n")
+        sys.stdout.buffer.write((json.dumps(fixture(), indent=2, allow_nan=False) + "\n").encode("utf-8"))
     elif len(sys.argv) == 3 and sys.argv[1] == "--report":
         verify_report_file(Path(sys.argv[2]))
     elif len(sys.argv) == 1:
-        verify_fixture(json.loads((FIXTURES / "diagnostic_plots.json").read_bytes()))
+        path = FIXTURES / "diagnostic_plots.json"
+        try:
+            verify_fixture(json.loads(path.read_bytes()))
+        except EssInputError:
+            raise
+        except ValueError as error:
+            message = f"{path}: {error}"
+            raise ValueError(message) from error
     else:
         message = "Use no arguments, --emit, or --report PATH"
         raise ValueError(message)
@@ -327,7 +389,7 @@ def cli() -> int:
     """Report ordinary input failures on stderr with a nonzero exit status."""
     try:
         main()
-    except (OSError, ValueError) as error:
+    except (OSError, PackageNotFoundError, ValueError, EssDrawTypeError) as error:
         sys.stderr.write(f"generate_diagnostic_plots.py: {error}\n")
         return 1
     return 0

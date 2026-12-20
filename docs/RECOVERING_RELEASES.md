@@ -1,75 +1,108 @@
 # Recovering an unfinished release
 
-Restore the original checkout and `TAG` in the new shell. Use the acquisition directory recorded at
-[benchmark acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks), including its `RRT_RELEASE_ACQUISITION` override if set.
-Run `just release-status` to locate the commit directory and its workflow receipts. For an uncertain write, check the recorded identity against the provider.
+Use the same step number as in [Releasing markov-chain-monte-carlo](RELEASING.md#contents). Resume at the first unfinished command.
+If a response was lost, check the original ID and provider state before repeating a write. Keep every journal and receipt while the outcome is uncertain.
+
+Restore the release checkout, `TAG`, `RELEASE_TRACKER` and the recorded paths and IDs for the current step. For the default acquisition, keep the sibling
+`release-handoffs/` directory. For a custom owner, export `RRT_RELEASE_ACQUISITION` with its original absolute path.
+
+After merge, restore `RELEASE_COMMIT` and run `just release-status` there. After evidence acceptance, set `COMMIT_DIR` to the printed directory,
+restore `RELEASE_BACKUP` and run the [backup function block in 2.1](RELEASING.md#21-accept-signed-evidence) in the new shell.
+If the handoff is damaged, [restore the original evidence](#preserve-the-accepted-evidence) first.
 
 ## Choose a recovery path
 
-| Where the release stopped | Recovery instructions |
+| [Prepare the release PR](#preparing-the-release-pr) | [Publish after merge](#publishing-after-merge) |
 | --- | --- |
-| Setup, authentication or a mid-release update | [Environment](#recover-the-release-environment) · [Unintended update](#recover-after-an-unintended-update) |
-| Release branch, metadata, changelog, dependency receipts or tests | [Branch and metadata](#recover-the-branch-metadata-or-notes) · [Release checks](#recover-the-release-checks) |
-| Paired benchmarks or generated outputs | [Acquisition](#recover-the-benchmark-acquisition) · [Report](#recover-report-promotion) · [README, CSV and SVG](#recover-the-readme-publication) |
-| Staging, staged review, commit or dry run | [Index and commit](#recover-candidate-staging-and-commit) · [Preflight and packaging](#recover-the-release-commit-checks) |
-| Local gates, branch push or PR | [Push gates](#recover-the-push-gates) · [Release PR](#recover-the-release-pr) |
-| Merge checkout, main CI, acceptance or backup | [Commit](#check-out-the-release-commit) · [CI and acceptance](#recover-the-original-signed-evidence) · [Backup](#preserve-the-accepted-evidence) |
-| Tag push, draft writer or partial staging | [Tag](#reconcile-the-tag-push) · [Writer](#recover-draft-preparation) · [Staging journal](#recover-staging) |
-| Benchmark dispatch, draft inspection or review | [Benchmark run](#recover-the-benchmark-dispatch) · [Draft and review](#recover-draft-inspection-and-review) |
-| GitHub publication or its verification receipt | [Release](#recover-github-publication) · [Original event](#recover-the-published-event-receipt) |
-| crates.io dispatch, approval or upload | [Registration](#recover-the-publisher-registration) · [Registry workflow](#recover-registry-approval-and-upload) |
-| Registry checksum, downstream build or release record | [Checksum](#recover-downstream-verification) · [Consumer](#verify-a-fresh-cargo-consumer) · [Tracker](#recover-the-release-record) |
-| Merged branch still present | [Branch cleanup](#recover-branch-cleanup) |
+| [1.1 Start the release branch](#11-start-the-release-branch) | [2.1 Accept signed evidence](#21-accept-signed-evidence) |
+| [1.2 Verify metadata and dependencies](#12-verify-metadata-and-dependencies) | [2.2 Tag the reviewed commit](#22-tag-the-reviewed-commit) |
+| [1.3 Acquire and back up benchmarks](#13-acquire-and-back-up-benchmarks) | [2.3 Verify the original draft](#23-verify-the-original-draft) |
+| [1.4 Review and commit the candidate](#14-review-and-commit-the-candidate) | [2.4 Stage and verify the assets](#24-stage-and-verify-the-assets) |
+| [1.5 Run the push gates](#15-run-the-push-gates) | [2.5 Review and publish on GitHub](#25-review-and-publish-on-github) |
+| [1.6 Open and merge the release PR](#16-open-and-merge-the-release-pr) | [2.6 Request publication to crates.io](#26-request-publication-to-cratesio) |
+|  | [2.7 Approve and watch the upload](#27-approve-and-watch-the-upload) |
+|  | [2.8 Check the published crate](#28-check-the-published-crate) |
+|  | [2.9 Complete the release](#29-complete-the-release) |
 
-## Recover the release environment
+[Changed inputs after measurement](#correct-a-candidate-after-acquisition) · [Rejected dispatch](#retry-a-rejected-dispatch) ·
+[Uncertain upload](#recover-registry-approval-and-upload)
 
-In a fresh shell, restore `TAG`, the checkout and the matching external handoff. `git --no-pager status --short --branch` identifies the branch and local
-changes. Check `uv --version` against `[tool.uv].required-version`. Return to [environment setup (1.1)](RELEASING.md#11-prepare-the-environment) to restore the
-pinned tools. If setup passed, restore the maintainer’s GitHub session and repeat [the access check (1.2)](RELEASING.md#12-check-github-access) before using it
-for a release operation.
+## Preparing the release PR
 
-## Recover after an unintended update
+### 1.1 Start the release branch
 
-Inspect the changes before continuing.
+#### Recover the release environment
+
+Check the checkout, `origin`, authenticated maintainer and open release tracker. Match `uv --version` to `[tool.uv].required-version` and use `just setup`
+with the reviewed pins. If authentication failed, restore access and repeat `gh auth status`.
 
 ```bash
 git --no-pager status --short --branch
-git --no-pager diff HEAD -- pyproject.toml uv.lock Cargo.toml Cargo.lock benches/diagnostic_backends/Cargo.lock dependency-sources.toml
+git --no-pager branch --list "release/$TAG"
 ```
 
-Restore the reviewed manifests, locks, tool versions and any release metadata from the intended branch or merge commit.
-Repeat [setup (1.1)](RELEASING.md#11-prepare-the-environment) with its pinned `uv` and run `just tools-check`. If the update touched measured inputs, follow
-[benchmark recovery](#recover-the-benchmark-acquisition) before resuming the first unfinished substep.
+If the branch exists, verify its base and resume there. Otherwise, confirm that the maintenance PR merged and start from a clean, current `main`.
 
-## Recover the branch, metadata or notes
+#### Recover after an unintended update
 
-- **Branch.** Inspect `git --no-pager branch --list "release/$TAG"`. If absent, return to [branch creation (1.3)](RELEASING.md#13-create-the-release-branch). If
-  present, confirm the intended base and switch to that branch with a clean checkout.
-- **Metadata.** Inspect both Cargo manifests and locks, the installation examples and `CITATION.cff`. Complete
-  [the metadata update (1.4)](RELEASING.md#14-update-the-release-metadata) for the same tag.
-- **Notes.** If the metadata agrees, return to [changelog generation (1.5)](RELEASING.md#15-generate-the-release-notes) using the prepared citation date. Review
-  the entry and any rotated archives.
+```bash
+git --no-pager diff HEAD -- pyproject.toml uv.lock Cargo.toml Cargo.lock \
+  benches/diagnostic_backends/Cargo.toml benches/diagnostic_backends/Cargo.lock dependency-sources.toml
+```
 
-## Recover the release checks
+Preserve the diff. Restore the reviewed manifests, locks, tools and release metadata from the intended branch or merge commit.
+Run `just setup && just tools-check`. If measured inputs changed, [reconcile the acquisition](#correct-a-candidate-after-acquisition).
 
-- **Build receipt missing.** Restore the build prerequisites and repeat [dependency receipt generation (1.6)](RELEASING.md#16-build-the-dependency-receipts) for
-  both locked Cargo graphs and the Python environment.
-- **Provenance mismatch.** Compare the reported dependency with its reviewed lock and source. Once reconciled, repeat
-  [published dependency verification (1.7)](RELEASING.md#17-verify-the-published-dependencies).
-- **Version or date mismatch.** Correct the prepared metadata, regenerate its notes if needed, then repeat
-  [the version and date check (1.8)](RELEASING.md#18-check-the-release-version-and-date).
-- **Failed or interrupted tests.** Preserve the original failing inputs and assertions, correct the cause, and rerun
-  [the release tests (1.9)](RELEASING.md#19-run-the-release-tests) on the candidate.
+[Resume at 1.1](RELEASING.md#11-start-the-release-branch).
 
-## Recover the benchmark acquisition
+### 1.2 Verify metadata and dependencies
 
-Read `just release-status` at the measured revision. Check the recorded identities, toolchain and the original `target/bench-reports/release-checkpoint`. With a
-partially completed pair, return to [benchmark acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) using `just performance-release --resume`. It
-reuses the completed measurements. If the raw run and manifest already exist, go directly to [report promotion](#recover-report-promotion).
+#### Recover the branch, metadata or notes
 
-If HEAD or a correctness input changed, preserve any promoted outputs and verify the backup of the previous acquisition owner if it exists. An interruption
-during timing can leave only the preparation and checkpoint. Keep those files for the old candidate. To start a corrected acquisition, select a fresh owner
-outside the checkout.
+Confirm the [release branch](#11-start-the-release-branch) and intended tag. Compare both Cargo manifests and lockfiles, installation examples and
+`CITATION.cff`. Finish `just update-version "$TAG"` if needed. When the metadata agrees, regenerate missing or stale notes with
+`just changelog-release "$TAG"` using the prepared citation date. Review the entry and any rotated archives.
+
+#### Recover the release checks
+
+- **Version or date mismatch.** Correct the metadata, regenerate the notes and repeat `just release-version-check`.
+- **Missing receipt.** Restore build prerequisites and repeat `just release-dependency-builds` for both locked Cargo graphs and the Python environment.
+- **Provenance mismatch.** Reconcile the reported dependency with the reviewed lock and source before repeating `just release-dependencies`.
+- **Failed tests.** Preserve the original inputs and assertions, correct the cause and repeat `just test-all`.
+
+[Resume at 1.2](RELEASING.md#12-verify-metadata-and-dependencies).
+
+### 1.3 Acquire and back up benchmarks
+
+#### Recover the benchmark acquisition
+
+At the measured revision, check `just release-status`, the original host and toolchain, `target/bench-reports/preparation.json` and
+`target/bench-reports/release-checkpoint`. Choose the first applicable path.
+
+- **Inputs changed.** [Prepare a corrected acquisition](#correct-a-candidate-after-acquisition).
+- **Report already promoted.** Verify it with `just performance-check` and finish the backup below.
+- **Raw run and manifest present.** [Recover promotion](#recover-report-promotion) without timing again.
+- **Pair interrupted.** Run `just performance-release --resume` with the original checkpoint. It preserves completed pairs and repeats the interrupted pair
+  in its declared order.
+- **Prepared but timing never started.** Confirm the saved plan and run `just performance-release` once. If preparation never completed, reconcile partial
+  files with the original owner before restarting preparation.
+
+#### Recover report promotion
+
+Compare `preparation.json`, `performance.run.json` and `performance.evidence.json` under `target/bench-reports/` with the original acquisition.
+Resolve any conflict against the backup. When all three agree, promote the retained pair at the measured revision.
+
+```bash
+just performance capture tooling/performance-release.toml --release-intent --promote && just performance-check
+```
+
+**Interrupted backup.** Check the complete original directory against the copy with `diff -qr "$ACQUISITION" "$RELEASE_BACKUP/acquisition"`.
+Keep partial copies separate and make a fresh verified copy if needed. Retain the original owner for preflight and signed acceptance.
+
+#### Correct a candidate after acquisition
+
+For a changed measured revision, source, harness or undeclared path, including documentation, preserve the old preparation, checkpoint, raw files
+and promoted outputs. Verify the original backup if available. Select a fresh acquisition directory outside the checkout.
 
 ```bash
 ROOT=$(git --no-pager rev-parse --show-toplevel) &&
@@ -78,7 +111,7 @@ ROOT=$(git --no-pager rev-parse --show-toplevel) &&
   printf '%s\n' "$RRT_RELEASE_ACQUISITION"
 ```
 
-Record the printed absolute path in the release tracker **before moving scratch files or starting measurement**. In each new shell, export
+Save the printed absolute path privately **before moving scratch files or starting measurement**. In each new shell, export
 `RRT_RELEASE_ACQUISITION` with that saved value. Archive the old scratch directory once, preserving its preparation, checkpoint and any raw files together.
 
 ```bash
@@ -89,33 +122,20 @@ ROOT=$(git --no-pager rev-parse --show-toplevel) && cd "$ROOT" &&
   fi
 ```
 
-Once the scratch paths are free, return to [acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) and run `just performance-release`.
-It creates the selected owner and writes the corrected checkpoint and raw pair under `target/bench-reports/`. If interrupted, resume
-[this acquisition (1.10)](RELEASING.md#110-acquire-the-paired-benchmarks) with `just performance-release --resume`. Keep the same owner for
-[promotion](#recover-report-promotion), [committed preflight (1.17)](RELEASING.md#117-verify-the-committed-benchmark-evidence)
-and [signed acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence).
+Review the corrected inputs and dependency receipts. With the scratch paths free, start a fresh preparation and acquisition under the new owner.
+Use that same directory for any resume, promotion, [preflight](#15-run-the-push-gates) and [signed acceptance](#21-accept-signed-evidence).
 
-## Recover report promotion
+[Resume at 1.3](RELEASING.md#13-acquire-and-back-up-benchmarks).
 
-At the measured revision, compare `preparation.json`, `performance.run.json` and `performance.evidence.json` under `target/bench-reports/` with the
-original acquisition. If both raw files and the preparation agree, promote them again without timing.
+### 1.4 Review and commit the candidate
 
-```bash
-just performance capture tooling/performance-release.toml --release-intent --promote
-```
+#### Recover the README publication
 
-Reconcile any conflicting file with the original backup. Return to [report verification (1.11)](RELEASING.md#111-verify-the-promoted-report) before regenerating
-the README.
+At the measured revision, check the promoted run and `tooling/performance-publication.toml`. Repeat `just performance-readme --preview` for trial 1's
+13 unthinned workflows. For missing or partial output, run `just performance-readme` and review the table, CSV and SVG together.
+Keep the full 22-workload archive intact.
 
-## Recover the README publication
-
-Check the promoted run and `tooling/performance-publication.toml` at the measured revision. Repeat
-[the README preview (1.12)](RELEASING.md#112-preview-the-readme-measurements) against the retained trial-1 selection. If output is absent or partial, repeat
-[the README update (1.13)](RELEASING.md#113-update-the-readme-measurements) and review the table, CSV and SVG together. Keep the 22-workload archive intact.
-
-## Recover candidate staging and commit
-
-Inspect the working tree, index and latest commit before repeating a write.
+#### Recover candidate staging and commit
 
 ```bash
 git --no-pager status --short --untracked-files=all
@@ -123,31 +143,35 @@ git --no-pager diff --cached --name-status
 git --no-pager log -1 --oneline --stat
 ```
 
-- **Files missing from the index or unrelated files staged.** Preserve unrelated work, reconcile the reviewed file list and return to
-  [candidate staging (1.14)](RELEASING.md#114-stage-the-candidate-files).
-- **Review interrupted or the index changed.** Repeat [the complete staged-diff review (1.15)](RELEASING.md#115-review-the-staged-diff), including added run
-  records and deleted files.
-- **Commit outcome unknown.** Compare HEAD and the index with the reviewed diff. If the candidate is still staged, return to
-  [the candidate commit (1.16)](RELEASING.md#116-commit-the-candidate). If HEAD already contains it and the tree is clean, go directly to
-  [benchmark preflight (1.17)](RELEASING.md#117-verify-the-committed-benchmark-evidence).
+- **Index incomplete or changed.** Preserve unrelated work. Reconcile the reviewed file list and repeat the full staged-diff review, including additions
+  and deletions.
+- **Commit outcome uncertain.** Compare HEAD and the index with the reviewed diff. Commit only if the candidate remains staged and uncommitted.
+  If HEAD contains the candidate and the tree is clean, record `PREPARATION_SHA` and continue to [preflight](RELEASING.md#15-run-the-push-gates).
 
-## Recover the release commit checks
+[Resume at 1.4](RELEASING.md#14-review-and-commit-the-candidate).
 
-For a preflight failure, compare each reported path with the acquisition. Reproduce declared outputs from the original measurements at the measured revision. If
-source or an undeclared path changed, including documentation, [acquire the corrected candidate](#recover-the-benchmark-acquisition). Review, stage and commit
-corrected outputs before repeating [benchmark preflight (1.17)](RELEASING.md#117-verify-the-committed-benchmark-evidence) on the clean commit.
+### 1.5 Run the push gates
 
-If Cargo packaging failed, inspect the default and all-feature archive or build diagnostics. Resolve the discrepancy, recheck any affected acquisition,
-then repeat [the Cargo dry run (1.18)](RELEASING.md#118-dry-run-cargo-publication).
+#### Recover the release commit checks
 
-## Recover the push gates
+If `just release-preflight` fails, compare each reported path with the original acquisition. Reproduce declared outputs at the measured revision.
+For changed inputs outside those outputs, [prepare a corrected acquisition](#correct-a-candidate-after-acquisition).
+Review, stage and commit corrections before repeating preflight on a clean commit.
 
-Compare the outgoing commit with the SHA covered by each gate. On the same content, resume the first interrupted gate at
-[security (1.19)](RELEASING.md#119-run-the-security-checks), [local CI (1.20)](RELEASING.md#120-run-local-ci) or
-[local review (1.21)](RELEASING.md#121-review-the-outgoing-changes). Verify findings against the source. For a changed candidate, repeat all three gates before
-pushing. Follow the [local review procedure](dev/DEVELOPING.md#local-coderabbit-review) for partial reviews or a request for paid continuation.
+For a failed `just publish-check`, compare the default and all-feature archives and build diagnostics. Resolve the discrepancy,
+recheck any affected acquisition and repeat the package check.
 
-## Recover the release PR
+#### Recover the push gates
+
+Compare the outgoing SHA and local content with each completed gate. For unchanged content, resume at the interrupted gate, in order
+`just security`, `just ci`, then `just review origin/main`. Verify findings against the source. A changed candidate needs all three gates again.
+For an incomplete review or paid continuation request, stop and follow the [local review procedure](dev/DEVELOPING.md#local-coderabbit-review).
+
+[Resume at 1.5](RELEASING.md#15-run-the-push-gates).
+
+### 1.6 Open and merge the release PR
+
+#### Recover the release PR
 
 ```bash
 git --no-pager rev-parse HEAD
@@ -155,48 +179,56 @@ git --no-pager ls-remote --heads origin "refs/heads/release/$TAG"
 gh pr list --head "release/$TAG" --base main --state all --json number,state,isDraft,url,headRefOid,mergeCommit
 ```
 
-- If the remote confirms absence, return to [the branch push (1.22)](RELEASING.md#122-push-the-release-branch). If the remote tip differs from the reviewed
-  candidate, reconcile the commits first.
-- If the branch matches and no PR exists, return to [PR creation (1.23)](RELEASING.md#123-open-the-release-pr). If the draft already exists, use its number and
-  [mark it ready (1.24)](RELEASING.md#124-mark-the-pr-ready-for-review) when reviewed.
-- For an open, ready PR, resume [hosted checks and reviews (1.25)](RELEASING.md#125-wait-for-the-pr-checks-and-reviews) on its head SHA. Once approved, return
-  to [merge (1.26)](RELEASING.md#126-merge-the-release-pr).
-- If merged, keep its full merge SHA and [check out that commit (2.1)](RELEASING.md#21-check-out-the-release-commit). If closed unmerged, inspect the PR history
-  before reopening it.
+- **Already merged.** Record the PR number, head and full merge SHA. Continue to [signed evidence](RELEASING.md#21-accept-signed-evidence).
+- **Open PR.** Confirm the head matches `PREPARATION_SHA`. Review the existing draft before marking it ready. For a ready PR, wait for checks,
+  reviews and any merge queue. Investigate a closed, unmerged PR before reopening it.
+- **No PR.** If the remote confirms the branch is absent, resume the push after verifying the gates. If the branch matches, open the draft.
+  Reconcile a different remote tip before pushing.
 
-## Check out the release commit
+[Resume at 1.6](RELEASING.md#16-open-and-merge-the-release-pr).
 
-Confirm the merged PR’s base is `main` and read its full `mergeCommit.oid`. If `main` advanced, fetch `origin/main` and check out that verified SHA detached in
-the clean release checkout. Compare `git --no-pager rev-parse HEAD` with the PR again at
-[release commit checkout (2.1)](RELEASING.md#21-check-out-the-release-commit). Use that commit through publication.
+## Publishing after merge
 
-## Recover the original signed evidence
+### 2.1 Accept signed evidence
 
-At [main CI (2.2)](RELEASING.md#22-wait-for-ci-on-the-merge-commit), locate the original push for the full merge SHA and both required SARIF results. Wait for a
-complete successful native attempt and its checkout-free signer. At [evidence acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence), rerun
-`just release-evidence` on the same clean commit. Before the final rename, `evidence/` is absent. After it, RRT revalidates the saved `selection.json`,
-`acceptance.json` and original ZIPs against the live identities.
+#### Check out the release commit
 
-If only benchmark acceptance failed, confirm the selected native attempt and unexpired artifacts, restore the original acquisition inputs and retry in place.
-If original files are damaged, follow [evidence backup and restoration](#preserve-the-accepted-evidence).
+Check `gh pr view "$RELEASE_PR" --json state,baseRefName,mergeCommit` for a merge into `main`.
+If `main` advanced, set `RELEASE_COMMIT` to the PR's full `mergeCommit.oid`. From a clean release checkout, fetch the branch and detach at that SHA.
 
-**Renewal before tagging.** First [check both tag refs](#reconcile-the-tag-push). For expired or changed native evidence, obtain and independently review a
-complete signed main attempt on the same commit. With maintainer approval, move the entire previous commit directory from `just release-status` to an unused
-sibling. Preserve its native ZIPs, benchmark acceptance, original acquisition and independent digests. Repeat
-[evidence acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence) and [the backup (2.4)](RELEASING.md#24-back-up-the-accepted-evidence) before creating
-the tag.
+```bash
+git fetch origin main && git switch --detach "${RELEASE_COMMIT:?Set RELEASE_COMMIT}" &&
+  git --no-pager rev-parse HEAD
+```
 
-For an existing unpublished draft, compare its original tag-push receipt with any renewed selection. If the receipt names the old evidence or is unavailable,
-preserve the draft, receipts and transfer for reconciliation. A replacement candidate needs its own pre-tag acceptance and original draft-writer receipt.
+Match HEAD to the PR and stay on that commit through publication.
 
-## Preserve the accepted evidence
+#### Recover the original signed evidence
 
-Return to [the evidence backup (2.4)](RELEASING.md#24-back-up-the-accepted-evidence) and compare the complete copy with the commit directory printed by
-`just release-status`. Preserve the layout and exact bytes, including every ZIP. If restoration is needed, wait for all handoff users to finish, prepare the
-complete original directory from an independent backup in a sibling location, and move the damaged directory aside before replacing it. Rerun
-[evidence acceptance (2.3)](RELEASING.md#23-accept-the-signed-evidence) on the restored selection.
+**Wait for the original main push** and both required SARIF results on the same SHA. Require a complete successful native attempt and its
+checkout-free signer. Repeat `just release-evidence` on that clean commit. Before the final rename, `evidence/` is absent. Afterward RRT revalidates
+`selection.json`, `acceptance.json` and the original ZIPs against the live identities.
 
-## Reconcile the tag push
+If only benchmark acceptance failed, verify the selected native attempt and unexpired artifacts, restore the acquisition inputs and retry in place.
+
+**Renewal before tagging.** [Check both tag refs](#reconcile-the-tag-push) first. For expired or changed evidence, obtain and independently review a complete
+signed main attempt on the same commit. With maintainer approval, move the entire previous commit directory from `just release-status` to an unused sibling.
+Keep the native ZIPs, benchmark acceptance, original acquisition and independent digests. Repeat acceptance and backup before tagging.
+
+For an existing draft, compare the original tag-push receipt with any renewed selection. If it names the old evidence or is missing, preserve the draft,
+receipts and transfer for reconciliation. A replacement candidate needs its own pre-tag acceptance and original draft-writer receipt.
+
+#### Preserve the accepted evidence
+
+Compare the backup with the complete commit directory printed by `just release-status`, including every ZIP. Preserve the layout and exact bytes.
+For restoration, wait for all handoff users to finish. Prepare the complete original directory from an independent backup in a sibling location.
+Move the damaged directory aside before replacing it. Rerun `just release-evidence` on the restored selection and verify a fresh backup.
+
+[Resume at 2.1](RELEASING.md#21-accept-signed-evidence).
+
+### 2.2 Tag the reviewed commit
+
+#### Reconcile the tag push
 
 ```bash
 git --no-pager rev-parse HEAD
@@ -204,165 +236,156 @@ git --no-pager show-ref --verify "refs/tags/$TAG"
 git --no-pager ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}"
 ```
 
-If both lookups confirm absence, resume [local tag creation (2.5)](RELEASING.md#25-create-the-annotated-tag). If only the local annotated tag exists, inspect
-its annotation and peeled commit and rerun `just release-evidence`. When it matches the accepted commit and the remote confirms absence, resume
-[the explicit tag push (2.6)](RELEASING.md#26-push-the-annotated-tag). If tag objects and peeled commits match on both sides,
-[wait for the original draft writer (2.7)](RELEASING.md#27-wait-for-draft-preparation). Preserve conflicting refs for reconciliation.
+- **Both absent.** After confirming both lookups completed, resume tag creation.
+- **Local annotated tag only.** Inspect the annotation and peeled commit. Revalidate `just release-evidence` and confirm remote absence before pushing.
+- **Objects and peeled commits match.** Continue to [the original draft writer](RELEASING.md#23-verify-the-original-draft).
+- **Conflicting or unknown state.** Preserve the refs and investigate before any write.
 
-### Renew evidence for a local-only tag
+#### Renew evidence for a local-only tag
 
-If the saved evidence expired before the push, pause other publishers. Confirm from GitHub that the tag was never pushed,
-there is no release or preparation run for it, and the registry version is absent. An unavailable provider or evidence of
-an earlier push requires reconciliation with that provider. With maintainer approval, preserve the original annotated object
-under a local recovery ref and remove only the original local tag. Run this on the clean reviewed commit.
+If evidence expired before the push, pause other publishers. Confirm with GitHub that the tag was **never pushed** and no release or preparation run exists.
+Confirm the exact registry version is absent. Stop if the provider is unavailable or an earlier push is possible.
+
+With maintainer approval, run the following on the clean reviewed commit. It preserves the annotated object under a local recovery ref and removes only
+that local tag in one transaction.
 
 ```bash
 (
   set -eu
-  remote=$(git ls-remote --refs origin "refs/tags/${TAG:?}")
+  remote=$(git --no-pager ls-remote --refs origin "refs/tags/${TAG:?}")
   test -z "$remote"
-  old=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
-  test "$(git rev-parse "$old^{commit}")" = "$(git rev-parse HEAD)"
+  old=$(git --no-pager rev-parse --verify "refs/tags/$TAG^{tag}")
+  test "$(git --no-pager rev-parse "$old^{commit}")" = "$(git --no-pager rev-parse HEAD)"
   printf 'create refs/release-recovery/%s/%s %s\ndelete refs/tags/%s %s\n' "$TAG" "$old" "$old" "$TAG" "$old" |
     git update-ref --stdin
 )
 ```
 
-After the transaction, [renew the evidence](#recover-the-original-signed-evidence) and retain the old handoff. Return to
-[tag creation (2.5)](RELEASING.md#25-create-the-annotated-tag), then [the tag push (2.6)](RELEASING.md#26-push-the-annotated-tag).
+[Renew the evidence](#recover-the-original-signed-evidence), retain the old handoff and verify the new backup before recreating and pushing the tag.
 
-## Recover draft preparation
+[Resume at 2.2](RELEASING.md#22-tag-the-reviewed-commit).
 
-Return to [draft preparation (2.7)](RELEASING.md#27-wait-for-draft-preparation) and inspect the original tag-push run, its `verify` job, preparation handoff,
-writer journal and receipt. If the writer lost its creation response, independently confirm the original numeric release ID from the creation or provider audit
-record. At [staging (2.8)](RELEASING.md#28-stage-the-signed-crate-and-benchmark-assets), pass both IDs.
+### 2.3 Verify the original draft
 
-```bash
-just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
-```
+#### Recover draft preparation
 
-Keep the writer and release IDs. Supply the same `--recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"` arguments at
-[draft review (2.12)](RELEASING.md#212-record-the-draft-review) and [GitHub publication (2.13)](RELEASING.md#213-publish-the-github-release). Without an
-authenticated original ID and handoff, retain the records for reconciliation.
-[Original writer evidence](https://github.com/acgetchell/research-repo-tools/blob/main/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response).
+Inspect attempt 1 of the original `prepare-release.yml` tag push, its `verify` job, the preparation handoff, writer journal and receipt.
+If the writer lost the creation response, independently confirm the original numeric release ID from the creation or provider audit record.
+Keep `WRITER_RUN_ID` and `ORIGINAL_RELEASE_ID`. Without an authenticated original ID and handoff, stop and preserve the records.
 
-## Recover staging
-
-For a TLS timeout, missing `draft/target.json` or partial upload, reopen the same clean checkout and external handoff. Use `just release-status` and compare the
-draft ID with the tag-push receipt. Return to [asset staging (2.8)](RELEASING.md#28-stage-the-signed-crate-and-benchmark-assets). RRT confirms already uploaded
-asset IDs and bytes and resumes the missing entries. Preserve the journal, target and transfer on any competing draft, extra asset or changed ID or digest.
-
-`just --evaluate release_environment` prints the stable controller path under `../release-handoffs/.controllers/`. Keep its original environment, resolver
-settings and managed Cargo cache. For an older staging record missing `staged-content.sha256`, repeat staging to capture the draft wording, then inspect it.
-For a release begun with the retired MCMC adapter, use the original tag checkout, lock, owner and journals.
-[Historical recovery instructions](dev/release-recovery.md).
-
-## Recover the benchmark dispatch
-
-At [benchmark dispatch (2.9)](RELEASING.md#29-dispatch-benchmark-verification), repeat `just release-benchmarks "$TAG"` to print the retained run URL. If
-GitHub’s response was lost, keep `benchmark-dispatch.json` in the commit directory printed by `just release-status`. Identify the original run for this tag and
-commit, then restore its receipt.
+At [staging](RELEASING.md#24-stage-and-verify-the-assets), use the recovery form once.
 
 ```bash
-just release-benchmarks "$TAG" --recover-run "$BENCHMARK_RUN_ID"
+with_evidence_backup just release-stage --recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"
 ```
 
-The command checks that run’s original inputs against the journal. If multiple runs match, restore `benchmark-dispatch.run.json` from an independent backup.
-Its `run` field is the original integer ID and `request_sha256` hashes the exact request bytes. For a confirmed provider rejection before run creation,
-see [rejected dispatches](#retry-a-rejected-dispatch).
+Append the same `--recover-draft "$WRITER_RUN_ID" "$ORIGINAL_RELEASE_ID"` arguments to `just release-review "$TAG"` and `just release-publish "$TAG"`
+in [2.5](RELEASING.md#25-review-and-publish-on-github). See [original writer evidence][writer].
 
-Return to [benchmark verification (2.10)](RELEASING.md#210-wait-for-benchmark-verification) on the recovered run. If verification failed, compare the crate
-with the signed manifest and the archive, policy and acceptance with the staged transfer. Preserve any conflicting evidence for investigation.
+[Resume at 2.3](RELEASING.md#23-verify-the-original-draft).
 
-If the original run ended in failure, cancellation or timeout with matching inputs, hold draft review and publication. Save the run ID, attempt, logs, both
-dispatch records and the unchanged draft and signed handoff. RRT 0.3.6 binds review and publication to attempt 1 of that run. Reopening the dispatch returns
-its existing receipt, and a GitHub rerun increments the attempt. Keep the original journal in place while the shared controller's recovery is tracked in
-[RRT #351](https://github.com/acgetchell/research-repo-tools/issues/351).
-[Benchmark receipt format](https://github.com/acgetchell/research-repo-tools/blob/main/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response).
+### 2.4 Stage and verify the assets
 
-## Recover draft inspection and review
+#### Recover staging
 
-Return to [draft inspection (2.11)](RELEASING.md#211-inspect-the-draft) using the original draft ID. Compare its title and notes with the changelog and its full
-asset inventory with the staged transfer. Reconcile changes to wording, IDs, sizes or digests before approving. If review alone was interrupted, return to
-[recording the review (2.12)](RELEASING.md#212-record-the-draft-review) in the same maintainer session and check its frozen inventory. Use the original writer
-IDs if the draft required recovery.
+For a TLS timeout, missing `draft/target.json` or partial upload, restore the clean checkout and external handoff.
+Run `just release-status` and match the draft ID to the tag-push receipt. Resume staging with the original arguments.
+RRT confirms existing asset IDs and bytes before uploading missing entries. Preserve the journal, target and transfer if a competing draft,
+extra asset, changed ID or digest appears.
 
-## Recover GitHub publication
+Keep the original controller environment, resolver settings and managed Cargo cache. `just --evaluate release_environment` prints the stable path
+under `../release-handoffs/.controllers/`. For an older record missing `staged-content.sha256`, repeat staging to capture the wording and inspect it.
+For a release begun with the retired adapter, use the original tag checkout, lock, owner and [recovery instructions](dev/release-recovery.md).
 
-Read the numeric release ID in `target.json` and inspect that release on GitHub. If the same draft is mutable and still matches the frozen review, return to
-[GitHub publication (2.13)](RELEASING.md#213-publish-the-github-release). If the same immutable release already has all reviewed asset IDs and bytes, continue
-at [published-event verification (2.14)](RELEASING.md#214-verify-the-published-event). Hold publication and registry dispatch if the ID, tag or inventory
-differs.
+#### Recover the benchmark dispatch
 
-## Recover the published event receipt
+With a saved run receipt, repeat `with_evidence_backup just release-benchmarks "$TAG"` to display the existing URL.
+After a lost response, keep `benchmark-dispatch.json`. Identify the original run for this tag and commit and restore its receipt.
 
-At [published-event verification (2.14)](RELEASING.md#214-verify-the-published-event), inspect attempt 1 of **Verify published GitHub release** for the
-immutable release ID, tag and commit. A successful first attempt requires its original receipt artifact. If setup failed before verification and receipt upload,
-the frozen acquisition, staging transfer and signed native acceptance can authenticate the original event. Set `PUBLISHED_EVENT_RUN` to its numeric run ID and
-`TARGET_DIR` to the Cargo target directory at the exact release checkout.
+```bash
+with_evidence_backup just release-benchmarks "$TAG" --recover-run "${BENCHMARK_RUN_ID:?Set the original benchmark run ID}"
+```
+
+RRT compares the inputs with the journal. If multiple runs match, restore `benchmark-dispatch.run.json` from an independent backup.
+Its `run` field is the original integer ID and `request_sha256` hashes the exact request bytes. See the [benchmark receipt format][benchmark].
+For a confirmed rejection before run creation, follow [rejected dispatches](#retry-a-rejected-dispatch).
+
+**Wait for the original run.** Check the crate against the signed manifest and the archive, policy and acceptance against the staged transfer.
+Only if `fetch` or `confirm-draft` alone failed and its **Confirm exhausted GitHub read retries** step succeeded, request recovery on that run.
+
+```bash
+with_evidence_backup just release-benchmarks "$TAG" --resume-fetch "${BENCHMARK_RUN_ID:?Set the original benchmark run ID}"
+```
+
+RRT checks the failed attempt, original inputs and live draft before requesting a full rerun. Preserve the `benchmark-recovery-*.json` authorization
+and both dispatch records. After an explicit rejection, correct the cause and repeat the recovery command. For an uncertain result, keep the claim
+and check the original run for its next attempt. Require `verify` and `confirm-draft` to pass on the same authorized attempt.
+
+For cancellation, timeout, failed content verification or an unproven read failure, hold review and publication. Keep the run ID, attempt, logs,
+dispatch records, unchanged draft and signed handoff. A manual GitHub rerun lacks the controller's recovery authorization.
+
+[Resume at 2.4](RELEASING.md#24-stage-and-verify-the-assets).
+
+### 2.5 Review and publish on GitHub
+
+#### Recover draft inspection and review
+
+Repeat `just release-inspect "$TAG"` on the original draft. Reconcile changes to title, notes, asset IDs, names, sizes or digests against the changelog
+and staged transfer. If only review was interrupted, record approval in the same maintainer session and check its frozen inventory.
+Use the [original writer IDs](#recover-draft-preparation) for a recovered draft.
+
+#### Recover GitHub publication
+
+Read the numeric ID in `draft/target.json` and inspect that release on GitHub.
+
+- **Same mutable draft and unchanged frozen review.** Resume publication in the reviewing session.
+- **Same immutable release with all reviewed asset IDs and bytes.** Continue with the original published event.
+- **Different ID, tag or inventory.** Hold publication and registry dispatch for reconciliation.
+
+#### Recover the published event receipt
+
+Inspect attempt 1 of **Verify published GitHub release** for the immutable release ID, tag and commit. A successful attempt requires its original receipt.
+If verification succeeded but receipt upload failed, the job retries once and checks for the original bytes after an uncertain response.
+**Wait for retention to finish.**
+
+Recover only if setup failed before verification or verification succeeded and only **Retain published release receipt** failed.
+Keep the run, artifact metadata, signed handoff and staged transfer. RRT authenticates any retained receipt against the original event and candidate.
+Set `PUBLISHED_EVENT_RUN` to the original numeric run ID and `TARGET_DIR` to the Cargo target directory at the exact release checkout.
 
 ```bash
 uv run --locked --only-group tooling research-repo-tools toolchain run --tool cargo -- \
-  cargo package --locked --no-verify --package markov-chain-monte-carlo --target-dir "${TARGET_DIR:?}"
-just release-recover-event "$TAG" --run-id "$PUBLISHED_EVENT_RUN" --target-dir "$TARGET_DIR"
+  cargo package --locked --no-verify --package markov-chain-monte-carlo --target-dir "${TARGET_DIR:?}" &&
+  with_evidence_backup just release-recover-event "$TAG" --run-id "${PUBLISHED_EVENT_RUN:?}" --target-dir "$TARGET_DIR"
 ```
 
-Keep the immutable release and hold dispatch if the original event is unavailable, verification itself failed, or the reviewed assets or signed evidence differ.
-A later attempt cannot supply the first attempt’s approval. Once the receipt verifies,
-[confirm Trusted Publishing (2.15)](RELEASING.md#215-confirm-cratesio-trusted-publishing).
+If the event is unavailable, verification itself failed, or the assets or signed evidence differ, keep the immutable release and hold dispatch.
+A later attempt cannot supply the first attempt's approval. Once the receipt verifies,
+[check Trusted Publishing](RELEASING.md#26-request-publication-to-cratesio).
 
-If verification passed and receipt upload failed, the job retries the upload once in the same attempt. After an uncertain response it tries up to three
-downloads into fresh directories. A successful download must match the original bytes. If retention still fails, hold crates.io dispatch and keep the
-original run, release ID, tag, commit, artifact metadata and signed handoff.
-Recovery after that attempt has ended is tracked in [RRT #352](https://github.com/acgetchell/research-repo-tools/issues/352).
+[Resume at 2.5](RELEASING.md#25-review-and-publish-on-github).
 
-## Recover the publisher registration
+### 2.6 Request publication to crates.io
 
-Compare the crate’s registration on crates.io and GitHub’s deployment environment with the [repository’s publisher settings](dev/crates-io-publishing.md).
-Correct the repository, workflow filename, environment or reviewer settings as needed and repeat
-[the registration check (2.15)](RELEASING.md#215-confirm-cratesio-trusted-publishing) before dispatch.
+#### Recover the publisher registration
 
-## Recover registry approval and upload
+Compare the crate's registration and deployment environment with [the publisher settings](dev/crates-io-publishing.md#publisher-identity).
+Correct the repository, workflow filename, environment, reviewer or tag policy before dispatch.
 
-- **Dispatch outcome unknown.** At [registry dispatch (2.16)](RELEASING.md#216-dispatch-the-cratesio-workflow), `just release-upload "$TAG"` reconciles the
-  saved request and returns the existing run URL. If the dispatch response was lost, wait for the original verification job’s dispatch-input receipt, then
-  repeat the command. If that receipt was never retained, restore the original local `.run.json` from a trusted handoff backup. Preserve conflicting inputs.
-- **Verification running.** Return to [registry verification (2.17)](RELEASING.md#217-wait-for-registry-verification). Match the selected run ID and attempt.
-  For a failed verify job, inspect whether any attempt reached the publisher before considering a retry.
-- **Deployment pending.** Open the existing run and return to [approval (2.18)](RELEASING.md#218-approve-the-cratesio-deployment) for its verified attempt.
-- **Upload running or uncertain.** Check the original publisher at [the upload (2.19)](RELEASING.md#219-wait-for-the-crate-upload). If its outcome is unknown,
-  run `just release-registry "$TAG" --expect present`. If the version exists, compare the checksum at
-  [registry checksum verification (2.20)](RELEASING.md#220-verify-the-registry-checksum). A match completes the upload. A conflicting checksum requires
-  maintainer reconciliation.
+#### Recover the registry dispatch
 
-If the original dispatch reached the publisher, confirm it has stopped and use its retained numeric `REGISTRY_RUN_ID`. Once a lookup confirms absence,
-rerun **all jobs on that same dispatch**.
+Run `with_evidence_backup just release-upload "$TAG"` with the original request to reconcile a saved dispatch and reopen its URL.
+If the response was lost, wait for the original verification job's dispatch-input receipt before repeating the command.
+If the receipt was never retained, restore the original local `.run.json` from a trusted handoff backup. Stop on conflicting inputs.
+For a run that already exists, [check its attempts](#recover-registry-approval-and-upload).
 
-```bash
-just release-registry "$TAG" --expect absent && gh run rerun "${REGISTRY_RUN_ID:?Set the original registry dispatch ID}"
-```
+#### Retry a rejected dispatch
 
-Wait for [verification on the new attempt (2.17)](RELEASING.md#217-wait-for-registry-verification), then reopen it with `just release-upload "$TAG"` and
-[approve that attempt (2.18)](RELEASING.md#218-approve-the-cratesio-deployment).
-
-If every previous attempt failed `verify` and skipped `publish`, restore the failed prerequisite. With the exact version confirmed absent, supply the
-latest failed run’s ID to `just release-upload "$TAG" "$FAILED_RUN_ID"`. RRT checks the run history and registry absence before requesting a new dispatch.
-For an explicit rejection before GitHub created a run, follow [rejected dispatches](#retry-a-rejected-dispatch).
-
-If `verify` was canceled or timed out before any publisher started, inspect the job conclusions for every attempt and the exact registry version.
-If the version is present, [verify its checksum (2.20)](RELEASING.md#220-verify-the-registry-checksum). If it is absent and every publisher was skipped,
-hold the upload and retain the original dispatch inputs, run ID and attempt history for the RRT maintainer. RRT 0.3.6 requires a failed verifier for a
-replacement dispatch or a previously started publisher for a same-run retry.
-
-### Retry a rejected dispatch
-
-If GitHub explicitly rejected the workflow dispatch before creating a run (for example, HTTP 401 for an expired credential),
-save the response, correct its cause, and recheck the workflow history for the exact tag and commit. For a registry dispatch, also confirm the
-version is absent. Coordinate with other publishers before moving the request. Keep the claim in place for timeouts, lost responses, an existing
-run receipt, or any uncertainty about whether GitHub accepted the request.
+Use this path only when GitHub explicitly rejected a benchmark or registry request before creating a run. Save the response, correct the cause and
+recheck the workflow history for this exact tag and commit. For the registry, confirm the exact version is absent. Coordinate with other publishers.
+Keep the claim in place after a timeout, a lost response, an existing receipt or any uncertainty about acceptance.
 
 For a confirmed rejection with no new run or receipt, set `REQUEST` to the original journal path printed by the failed command.
-Archive that single request in a new directory beside it. Keep the reviewed transfer and all earlier run receipts in place.
+Archive that single request beside the original. Leave the reviewed transfer and all previous run receipts in place.
 
 ```bash
 test -f "$REQUEST" && test ! -e "${REQUEST%.json}.run.json" && \
@@ -370,29 +393,74 @@ test -f "$REQUEST" && test ! -e "${REQUEST%.json}.run.json" && \
   mv "$REQUEST" "$REJECTED/"
 ```
 
-After the move succeeds, return to the original [benchmark dispatch (2.9)](RELEASING.md#29-dispatch-benchmark-verification) or
-[crates.io dispatch (2.16)](RELEASING.md#216-dispatch-the-cratesio-workflow) with the same arguments. Keep the rejection and archived request.
+After the move succeeds, repeat the original [benchmark dispatch](RELEASING.md#24-stage-and-verify-the-assets) or
+[registry dispatch](RELEASING.md#26-request-publication-to-cratesio) with the same arguments. Retain the rejection and archived request.
 
-## Recover downstream verification
+[Resume at 2.6](RELEASING.md#26-request-publication-to-cratesio).
 
-Repeat [the registry checksum check (2.20)](RELEASING.md#220-verify-the-registry-checksum) against the same immutable release and exact crates.io version. If
-visibility is delayed, keep the original upload receipt and recheck. If the digest differs, preserve both digests, the release ID and upload attempt for
-reconciliation. After a match, test the consumer.
+### 2.7 Approve and watch the upload
 
-## Verify a fresh Cargo consumer
+#### Recover registry approval and upload
 
-Repeat [the consumer check (2.21)](RELEASING.md#221-test-the-published-crate) in a fresh project and Cargo home using the same exact version. Record which of
-default or expanded features failed and the Cargo diagnostic. A matching published checksum and a consumer failure belong in the release tracker for
-investigation.
+Match the run ID and attempt before acting. Inspect **every attempt** to determine whether `publish` ever started.
 
-## Recover the release record
+- **Verification running.** Wait for `verify` on the original dispatch.
+- **Deployment pending.** Open the verified attempt and approve its `crates-io` deployment.
+- **Upload running.** Wait for that publisher to stop. For an uncertain result, check `just release-registry "$TAG" --expect present`.
+  If the exact version exists, [compare the checksum](#recover-downstream-verification). A match completes the upload.
+  Stop on a mismatch or inconclusive lookup.
 
-If the Zenodo record is delayed, keep the verified crates.io checksum and return to [Zenodo verification (2.22)](RELEASING.md#222-verify-the-zenodo-record) when
-the record appears. For missing tracker evidence, recover the original run IDs, hashes and consumer results, then return to
-[tracker completion (2.23)](RELEASING.md#223-complete-the-release-tracker).
+**Publisher started and stopped, version confirmed absent.** Use the original numeric `REGISTRY_RUN_ID`. Rerun all jobs on that same dispatch.
 
-## Recover branch cleanup
+```bash
+just release-registry "$TAG" --expect absent &&
+  gh run rerun "${REGISTRY_RUN_ID:?Set the original registry dispatch ID}"
+```
 
-Compare the release PR’s merged head SHA with the local branch at [local cleanup (2.24)](RELEASING.md#224-remove-the-merged-release-branch-locally) and the
-remote branch at [GitHub cleanup (2.25)](RELEASING.md#225-remove-the-merged-release-branch-on-github). An absent branch is already clean. Preserve any moved tip
-or unmerged local commits for inspection.
+**Wait for verification on the new attempt.** Reopen it with `with_evidence_backup just release-upload "$TAG"`, update `ATTEMPT` and approve that attempt.
+
+**Every attempt failed verification and skipped publication.** Repair the prerequisite. With the version confirmed absent, supply the latest
+failed run's ID. RRT checks the history and registry absence before requesting a new dispatch.
+
+```bash
+with_evidence_backup just release-upload "$TAG" "${FAILED_RUN_ID:?Set the latest failed registry run ID}"
+```
+
+Record the new dispatch and return to [2.6](RELEASING.md#26-request-publication-to-cratesio).
+
+**Verification canceled or timed out before any publisher started.** Check the exact version. If present, verify its checksum. If absent, hold the upload
+and retain the dispatch inputs, ID and attempt history for the RRT maintainer. RRT 0.3.7 requires a failed verifier for a replacement dispatch
+or a previously started publisher for a same-run retry.
+
+[Resume at 2.7](RELEASING.md#27-approve-and-watch-the-upload).
+
+### 2.8 Check the published crate
+
+#### Recover downstream verification
+
+Repeat `just release-verify "$TAG"` against the same immutable release and exact crates.io version. If visibility is delayed, keep the original upload
+receipt and recheck. If the checksum differs, preserve both digests, the release ID and upload attempt for reconciliation. Proceed only after a match.
+
+#### Verify a fresh Cargo consumer
+
+Use a fresh project and Cargo home for the same exact version. Record whether the default or expanded feature check failed and retain the Cargo
+diagnostic. Investigate a consumer failure in the release tracker even when the published checksum matches.
+
+[Resume at 2.8](RELEASING.md#28-check-the-published-crate).
+
+### 2.9 Complete the release
+
+#### Recover the release record
+
+For a delayed Zenodo record, keep the verified crates.io checksum and wait for the version-specific DOI. Recover missing run IDs, hashes and consumer
+results from the original receipts. Leave the release tracker open until its acceptance criteria are met.
+
+#### Recover branch cleanup
+
+Check the merged PR's `headRefOid` against each local and remote branch tip. An absent branch is already clean. Preserve any moved tip or unmerged
+local commits for inspection.
+
+[Resume at 2.9](RELEASING.md#29-complete-the-release).
+
+[writer]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response
+[benchmark]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response

@@ -15,6 +15,7 @@ just fix              # Apply formatters/auto-fixes (mutating)
 just lint             # All lint groups
 just actions-check    # Offline coupled Actions pin consistency
 just update-actions --dry-run  # Preview the shared Actions update
+just semgrep-validate # Validate local and shared rules with the locked scanner
 just setup            # Install managed tools / verify system prerequisites
 just update           # Update dependencies, managed Cargo tools, and tool pins
 just test             # Focused unit + doc tests
@@ -37,11 +38,14 @@ just examples         # Run all examples
 
 - `just fmt-check` - Rust formatting check
 - `just clippy` - Clippy with `pedantic`, `nursery`, and `cargo` warnings
+- `just changelog-check` - changelog consistency
 - `just python-check` - full configured Ruff formatting/linting and Ty checks for all Python files, including Semgrep fixtures
 - `just notebook-lint` - notebook JSON, output hygiene, cell compilation, Ruff, and Ty checks
 - `just validate-json` - JSON syntax validation
 - `just yaml-check` - YAML formatting check through dprint Pretty YAML
 - `just action-lint` - GitHub Actions validation through `actionlint`
+- `just actions-check` - offline consistency of workflow and composite action pins
+- `just workflow-allowlist-check` - workflow allowlist consistency
 - `just zizmor` - pinned GitHub Actions security analysis through shared authentication and audit policy
 - `just justfile-fmt-check` - Justfile formatting check
 - `just toml-fmt-check` - TOML formatting check through Taplo
@@ -49,14 +53,16 @@ just examples         # Run all examples
 - `just markdown-check` - Markdown formatting check through rumdl
 - `just spell-check` - Spellcheck through `typos`
 - `just release-version-check` - synchronized release metadata and stable documentation link policy validation
+- `just performance-check` - performance evidence and report validation
 - `just semgrep` - Repository-owned Rust and Python policy rules
 - `just semgrep-test` - Tests for the repository-owned Semgrep rules
 
-For cross-repo muscle memory, the same checks are also available through grouped lint aliases:
+Use the grouped lint aliases for a subset of these checks. Running `just lint` omits `changelog-check`, `notebook-lint`, `actions-check`,
+`release-version-check`, and `performance-check`.
 
 - `just lint` - all lint groups
 - `just lint-code` - Rust formatting, Clippy, Python checks, Semgrep, and Semgrep rule tests
-- `just lint-config` - JSON, TOML, YAML, GitHub Actions, and Actions security validation
+- `just lint-config` - JSON, TOML, YAML, Justfile formatting, actionlint, workflow allowlist, and zizmor
 - `just lint-docs` - Markdown formatting and spellcheck
 
 `just ci` is the comprehensive local and GitHub Actions entrypoint. Its dependency list is a flat union of focused validators: GitHub Actions, Markdown,
@@ -180,7 +186,7 @@ default `origin/main` is checked against the live remote before review. If the l
 `git fetch origin`; a failed remote lookup also stops review. Explicit local bases such as `main` skip this remote check. The recipes do not fetch or change
 Git state.
 
-Both recipes invoke the published `research-repo-tools==0.3.6` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
+Both recipes invoke the published `research-repo-tools==0.3.7` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
 The shared package owns the provider protocol and its process-stub tests.
@@ -199,14 +205,14 @@ branch review will cover every other changed file. Keep the complete preparation
 2. Record the preparation SHA, PR base ref and tip, and unique merge base. In a disposable review worktree at the merge base, stage the preparation
    tree, then restore that one raw path to its base state. Review the staged diff. Every other path must match the preparation commit in content
    and mode, including sibling `evidence.json`, indexes, figures, reports, README, benchmark sources, and interpretation.
-   Use the [RRT 0.3.6 staged comparison commands][rrt-payload-review].
+   Use the [RRT 0.3.7 staged comparison commands][rrt-payload-review].
 3. Follow the [push gate's helper invocation][payload-helper] to run `just review "$base_ref"` in the staged review worktree. The installed
    `pr-push-gate/scripts/benchmark_review.py` writes a success receipt to stdout and the review log to stderr. Save them as `receipt.json` and
    `review.log` in a fresh evidence directory outside both worktrees. Retain the preparation SHA, base ref, tip and merge base, excluded path,
    preflight result, trusted digests and terminal review record. Require a fresh completion listing every staged sibling and zero skipped files.
    A skipped sibling blocks the push. Use full branch review when the comparison is unavailable. Run security, CI and scientific checks on the full preparation.
 
-[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.6/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 [payload-helper]: https://github.com/acgetchell/dotfiles/blob/c5696b91e710f133b24f0dc9c57908a47867f1fe/agents/.agents/skills/pr-push-gate/references/benchmark-review.md
 
 ### CodeRabbit CLI
@@ -287,11 +293,15 @@ TOML pins and retain previous managed versions on failure. `cargo-update` and th
 stable-uv preflight. The shared updater refreshes the root lock and synchronizes dev, then refreshes and synchronizes any independent projects declared
 in `deps.python-projects`. It rejects direct tool and transitive lockfile downgrades before synchronization.
 
-The root Python 3.15 environment owns Semgrep alongside the other development tools, following Delaunay's unified setup. Native scans, fixtures, and SARIF
-use the same lock. Preserve the scanner's exact pin and native-wheel requirement, PyJWT compatibility floor, patched MCP 1.x and matching OpenTelemetry
-family, and `pywin32` override for Python 3.15 Windows wheels. The shared scan and fixture launcher owns the unlimited Linux stack workaround for
+The Python 3.15 `dev` group requests RRT's `semgrep` extra. The `tooling` group used by isolated release jobs stays independent of the scanner.
+`uv.lock` selects the exact native scanner for validation, fixtures and SARIF. Keep the native-wheel requirement, shared Semgrep constraints,
+and PyJWT compatibility floor. Semgrep supplies the OpenTelemetry requirements and pins `pywin32==312` for Python 3.15 Windows wheels.
+The shared scan and fixture launcher owns the unlimited Linux stack workaround for
 [Semgrep #11979](https://github.com/semgrep/semgrep/issues/11979). OSV and Dependabot cover the unified Python lock.
-Shared setup and the fixture gate verify the selected interpreter, installed scanner distribution, executable, and native version against the root lock.
+
+Run `just semgrep-validate` after changing rule definitions or selection. The scanner can contact Semgrep for the rule-lint pack.
+RRT supplies the selected checkout credential, GitHub Script interpolation and locked uv rules and their fixtures. The trusted Dependabot caller
+requires `pull_request_target`, so the blanket event prohibition remains disabled. Run `just semgrep-test` for the shared and local fixtures.
 
 `just semgrep` runs the shared strict scanner with one native invocation per bounded batch and paired JSON/SARIF reports under `target/security/semgrep/`.
 Its explicit Git glob patterns cover the paths governed by `semgrep.yaml`; the consumer scope test requires both declarations to stay aligned.
@@ -301,12 +311,15 @@ valid reports are uploaded. RRT owns batching, report validation, stale-report r
 ### Adopt a shared tooling release
 
 - To select an exact RRT release, run `just shared-python-plan VERSION`, review the preview, and apply it with `just shared-python-update VERSION`. The
-  apply step updates both dependency-group pins, the Python mirrors, `uv.lock`, `.venv`, and the notebook kernel. Then align the version in the
+  apply step updates the dev, notebook and tooling pins, Python mirrors, `uv.lock`, `.venv` and the notebook kernel. Then align the version in the
   `tooling` source selection in `dependency-sources.toml`.
 - For routine maintenance, `just update` and `just update-python-dependencies` can adopt a newer RRT release compatible with the current Python
   requirements. The updater advances the exact pins and source selection together. Use the standalone recipes when the Python baseline changes.
 
-After either path, align the isolated native CI signer pin and resolution cutoff in `ci.yml`. Choose a cutoff after the required uploads.
+Both paths inherit the Rust channel and root Cargo MSRV through `inherit-rust` and `inherit-rust-msrv`. Review compiler changes before applying them.
+Keep the MSRV in `clippy.toml` and `benches/diagnostic_backends/Cargo.toml` aligned. Run `just tools-check` to check the installed toolchain.
+
+After either path, align the isolated native CI signer's uv version, RRT pin and resolution cutoff in `ci.yml`. Choose a cutoff after the required uploads.
 The release controller and hosted workflow runtime use the project lock. Update `dependabot-auto-merge.yml` to use the reviewed release commit
 for the reusable workflow.
 
@@ -348,14 +361,19 @@ subpaths. The checker and `just update-actions [--dry-run]` share the exact scop
 `.github/workflows` plus `.github/actions/setup-toolchain/action.yml`.
 Both local and hosted repository tooling run this check alongside actionlint and zizmor.
 
-Dependabot owns routine SHA/version bumps under the existing review policy.
-Maintainers reconcile partial groups through the shared updater, review its diff,
-and rerun `just actions-check`. Setup-uv resolves the latest stable release.
-CodeQL publishes bundle releases alongside Action releases. Before running the
-updater, advance the three targets and the shared reviewed Action tag and peeled
-commit in `[[consistency.releases]]`. The offline gate checks every CodeQL
-subpath against that reviewed pair. zizmor's online audit checks remote
-SHA/version identity. Publishing workflow changes still require maintainer review.
+Dependabot proposes routine updates. For a coupled update, copy the proposed Action tags and full commit SHAs from its diff.
+Use the CodeQL Action tag, since the repository also publishes bundle releases. Preview the exact candidates and review the diff and plan ID.
+
+```bash
+just update-actions --dry-run \
+  --candidate "astral-sh/setup-uv@$UV_TAG=$UV_SHA" \
+  --candidate "github/codeql-action@$CODEQL_TAG=$CODEQL_SHA"
+```
+
+The CodeQL candidate reconciles all three subpaths, policy targets and the reviewed tag and commit. The setup-uv candidate preserves the
+`latest` selector for future updates. To apply the reviewed plan, repeat the command with `--apply-plan "$PLAN_ID"` in place of `--dry-run`.
+If the inputs changed, preview again. Run `just actions-check` and `just zizmor --require-online` to verify consistency and remote tag identity.
+Publishing workflow changes still require maintainer review.
 
 ## Dependabot Automation
 
@@ -403,7 +421,7 @@ remains on the narrower `rustfmt` `max_width = 100` setting because wide Rust si
 - Broad all-feature release-profile unit and integration tests: `just test-rust-ci`
 - Broad Rust runnable tests plus doctests: `just test-rust`
 - Python tooling tests: `just test-python`
-- Single runnable test by name filter: `uv run --locked --group dev research-repo-tools toolchain run -- cargo nextest run chain_samples_near_mode`
+- Single runnable test by name filter: `uv run --locked --group dev research-repo-tools toolchain run -- cargo nextest run step_samples_near_normal_mode`
 - Examples: `just examples` builds all examples once, then runs the compiled binaries.
 - Property-based Rust tests live in integration files named `tests/proptest_*.rs`; keep `src` unit tests deterministic unless a private helper requires a
   local test.
@@ -431,9 +449,10 @@ The single Ising executable runs once in `just ci`, generating baseline and cold
 The rank/efficiency notebook retains a byte-exact report copy, hash manifest, numeric CSVs, and three figures under `target/notebooks/diagnostics/`;
 see [the analysis guide](../ANALYZING_CHAINS.md).
 
-`just notebook-ising-figure` promotes `target/notebooks/ising_energy_trace.png` to the tracked README asset. MCMC retains its input validation, acceptance
-statistics, plot content, and explicit `MCMC_TRACE_PATH`, `MCMC_REPO_ROOT`, and `MCMC_NOTEBOOK_OUTPUT_DIR` semantics. Use `just notebook-clear-outputs-all` for
-deliberate source cleanup.
+`just notebook-ising-figure` copies the current four-chain plot from `target/notebooks/ising_energy_trace.png` to `docs/assets/ising_energy_trace.png`.
+The README displays a historical single-chain image pinned to an earlier commit. Regenerating the local file leaves that image unchanged.
+Before promoting figures, unset all four [notebook path overrides](../ANALYZING_CHAINS.md#render-the-ising-figures), including empty values.
+Use `just notebook-clear-outputs-all` for deliberate source cleanup.
 
 ## Benchmarks
 

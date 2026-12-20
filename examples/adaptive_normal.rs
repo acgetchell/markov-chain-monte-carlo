@@ -61,8 +61,7 @@ fn main() -> Result<(), ExampleError> {
     let mut rng = StdRng::seed_from_u64(42);
     let mut tuning =
         AdaptiveScale::new(0.01, 0.44, 0.001..=100.0).map_err(ExampleError::Adaptation)?;
-    let chain = Chain::new(5.0, &Normal).map_err(ExampleError::Sampling)?;
-    let mut sampler = Sampler::new(chain, &Normal, Walk { width: 0.01 }, &mut rng)
+    let mut sampler = Sampler::from_state(5.0, &Normal, Walk { width: 0.01 }, &mut rng)
         .map_err(ExampleError::Sampling)?;
 
     println!(

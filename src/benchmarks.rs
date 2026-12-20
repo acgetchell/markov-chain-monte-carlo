@@ -71,6 +71,8 @@ pub enum BenchmarkTarget {
     /// Mean: `[0, 0]`; covariance: `diag(100, 19)`. The shear has unit
     /// Jacobian, so no state-dependent normalization is needed. The normalization
     /// integral is `20 pi`. The positive bend convention is fixed by this formula.
+    /// See [Haario, Saksman and Tamminen (1999)](https://doi.org/10.1007/s001800050022)
+    /// for the twisted Gaussian family.
     Banana,
 }
 

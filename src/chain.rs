@@ -79,7 +79,8 @@ fn accept_from_log_uniform(log_alpha: f64, log_u: f64) -> bool {
 /// Draw a log-uniform variate and apply Metropolis-Hastings acceptance.
 ///
 /// This exists so all step implementations use the same stable log-space
-/// acceptance rule without exponentiating tiny probabilities.
+/// acceptance rule without exponentiating tiny probabilities. The finite set
+/// of representable `Open01` draws still limits the smallest attainable draw.
 fn accept_log_alpha<R: Rng + ?Sized>(log_alpha: f64, rng: &mut R) -> bool {
     let log_u: f64 = rng.sample::<f64, _>(Open01).ln();
     accept_from_log_uniform(log_alpha, log_u)
@@ -258,6 +259,30 @@ impl<I> Step<I> {
     pub const fn info(&self) -> Option<&I> {
         match &self.details {
             StepDetails::NoProposal { info } => info.as_ref(),
+            StepDetails::Accepted { info, .. } | StepDetails::RejectedProposal { info, .. } => {
+                Some(info)
+            }
+        }
+    }
+
+    /// Consume the step to move its proposal metadata into an owning sink.
+    ///
+    /// This preserves the same absence of metadata as [`Self::info`] without
+    /// requiring the metadata to implement `Clone`.
+    ///
+    /// ```
+    /// use markov_chain_monte_carlo::Step;
+    ///
+    /// fn collect_metadata(step: Step<String>, records: &mut Vec<String>) {
+    ///     if let Some(info) = step.into_info() {
+    ///         records.push(info);
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn into_info(self) -> Option<I> {
+        match self.details {
+            StepDetails::NoProposal { info } => info,
             StepDetails::Accepted { info, .. } | StepDetails::RejectedProposal { info, .. } => {
                 Some(info)
             }
@@ -918,7 +943,7 @@ impl<S> Drop for StateSnapshotRollback<'_, S> {
 #[must_use]
 pub struct Chain<S> {
     /// Current state.
-    pub(crate) state: S,
+    state: S,
     /// Current log-probability of the state.
     log_prob: f64,
     /// Number of accepted moves.
@@ -1147,6 +1172,7 @@ impl<S> Chain<S> {
             Ok(M::accepted(log_prob_before, log_prob_new, log_alpha))
         } else {
             self.rejected = self.rejected.saturating_add(1);
+            drop(proposed);
             #[cfg(feature = "tracing")]
             self.trace_step("by_value", StepOutcome::RejectedProposal);
             Ok(M::rejected(log_prob_before, log_alpha))
@@ -1457,6 +1483,7 @@ impl<S> Chain<S> {
             ))
         } else {
             self.rejected = self.rejected.saturating_add(1);
+            drop(plan);
             #[cfg(feature = "tracing")]
             self.trace_step("delayed", StepOutcome::RejectedProposal);
             Ok(M::rejected(captured, log_prob_before, log_alpha))
@@ -1621,6 +1648,7 @@ impl<S> Chain<S> {
             ))
         } else {
             self.rejected = self.rejected.saturating_add(1);
+            drop(plan);
             #[cfg(feature = "tracing")]
             self.trace_step("delayed_checked", StepOutcome::RejectedProposal);
             Ok(Step::rejected_proposal(info, log_prob_before, log_alpha))
@@ -1727,7 +1755,6 @@ impl<S> Chain<S> {
     /// is needed.
     ///
     /// ```
-    /// use approx::assert_relative_eq;
     /// use markov_chain_monte_carlo::prelude::*;
     ///
     /// # struct T;
@@ -2115,7 +2142,21 @@ mod tests {
     }
 
     #[test]
-    fn accept_extreme_tail_log_space() {
+    fn step_metadata_moves_without_cloning() {
+        struct Token(u32);
+        for step in [
+            Step::no_proposal(Some(Token(7)), 0.0),
+            Step::accepted_proposal(Token(7), 0.0, 0.0, 0.0),
+            Step::rejected_proposal(Token(7), 0.0, -1.0),
+        ] {
+            assert_eq!(step.into_info().unwrap().0, 7);
+        }
+        assert!(Step::<Token>::no_proposal(None, 0.0).into_info().is_none());
+    }
+
+    #[test]
+    fn extreme_tail_comparator_accepts_synthetic_log_uniforms() {
+        // Exercise the comparator independently of Open01's finite random grid.
         let log_alpha = -800.0;
 
         assert!(

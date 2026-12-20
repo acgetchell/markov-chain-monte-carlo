@@ -6,6 +6,7 @@ import json
 import math
 import statistics
 import sys
+from contextlib import chdir
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +40,39 @@ def write_ising_trace(path: Path) -> None:
     """Create the parent directories and write a valid trace containing a single Ising observation."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"chain_id,step,accepted,proposed,log_prob,energy,magnetization\n0,0,false,false,-1.0,-2.0,0.5\n")
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+@pytest.mark.parametrize(
+    ("notebook", "variable"),
+    [
+        ("ising_trace_analysis", "MCMC_TRACE_PATH"),
+        ("ising_trace_analysis", "MCMC_REPO_ROOT"),
+        ("ising_trace_analysis", "MCMC_NOTEBOOK_OUTPUT_DIR"),
+        ("ising_trace_analysis", "MCMC_DIAGNOSTICS_PATH"),
+        ("diagnostic_plots", "MCMC_REPO_ROOT"),
+        ("diagnostic_plots", "MCMC_NOTEBOOK_OUTPUT_DIR"),
+        ("diagnostic_plots", "MCMC_DIAGNOSTICS_PATH"),
+    ],
+)
+def test_blank_path_override_fails_before_fallback_or_publication(
+    project: NotebookProject, monkeypatch: pytest.MonkeyPatch, notebook: str, variable: str, blank: str
+) -> None:
+    original_directory = Path.cwd()
+    trace = project.root / "target/ising_1d_trace.csv"
+    write_ising_trace(trace)
+    prior_trace = trace.read_bytes()
+    manifest = project.root / "manifest.json"
+    manifest.write_bytes(b"prior output\r\n")
+    monkeypatch.setenv(variable, blank)
+    path = project.root / f"notebooks/{notebook}.ipynb"
+    cell = next(cell for cell in json.loads(path.read_bytes())["cells"] if cell["cell_type"] == "code")
+    with chdir(project.root), pytest.raises(ValueError, match=f"{variable} must be a nonblank path"):
+        exec("".join(cell["source"]), {})  # noqa: S102 - exercise the real notebook input selection.
+    # Windows cannot remove the isolated project while it is the process cwd.
+    assert Path.cwd() == original_directory
+    assert trace.read_bytes() == prior_trace
+    assert manifest.read_bytes() == b"prior output\r\n"
 
 
 def test_notebook_lint_rejects_dependency_installation(project: NotebookProject, capsys: pytest.CaptureFixture[str]) -> None:
@@ -207,6 +241,8 @@ def test_discard_table_preserves_finite_means_and_mcse_at_extreme_scales() -> No
     for cell in json.loads(notebook.read_bytes())["cells"]:
         if cell["id"] in {"summarize-chains", "scalar-autocorrelation-estimators", "calculate-discard-sensitivity"}:
             exec(compile("".join(cell["source"]), cell["id"], "exec"), namespace)  # noqa: S102 - run the checked-in estimators and table.
+    tiny = pl.DataFrame({"step": [1, 2, 3, 4], "energy": [math.ulp(0.0), 0.0, 0.0, 0.0]})
+    assert namespace["energy_mean_mcse"](tiny) is None
     table = namespace["discard_sensitivity"]
     assert table["chain_id"].to_list() == [0, 2**64 - 1]
     assert namespace["summary"]["mean_energy"].to_list() == [2.5 * scale for scale in scales]
@@ -227,6 +263,7 @@ _PRODUCTION_SCOPE = "production_including_observation_excluding_warmup_export_an
         (5, 0.5, 0, "Timing sample counts do not match the analyzed trace.", _PRODUCTION_SCOPE, None, "unavailable for analyzed samples"),
         (4, -1.0, 0, "Elapsed seconds must be a finite nonnegative number.", _PRODUCTION_SCOPE, None, "unavailable for analyzed samples"),
         (4, 0.0, 0, None, _PRODUCTION_SCOPE, None, "unavailable for analyzed samples"),
+        (4, 0.5, -1, "Discard count must be a nonnegative integer.", _PRODUCTION_SCOPE, None, "unavailable for analyzed samples"),
         (4, 0.5, 1, None, _PRODUCTION_SCOPE, None, "unavailable for analyzed samples"),
         (4, 0.5, 0, None, None, None, "unavailable for analyzed samples"),
         (4, 0.5, 0, None, "including_warmup", None, "unavailable for analyzed samples"),
@@ -301,13 +338,15 @@ for row in ess_rows:
     if expected_error is not None:
         execution_report = execution.report
         assert execution_report["status"] == "failed"
-        assert execution_report["failed_cell"]["id"] == "compute-effective-sample-sizes"
+        assert execution_report["failed_cell"]["id"] == ("analyze-autocorrelation-by-chain" if discard < 0 else "compute-effective-sample-sizes")
+        assert not (tmp_path / "figures").exists()
         assert execution_report["error"]["type"] == "CellExecutionError"
         assert "ValueError" in execution_report["error"]["message"]
         assert expected_error in execution_report["error"]["message"]
 
 
 def configure_invalid_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    """Apply one named timing fault and direct the notebook to the paired trace, report and output directory."""
     trace_path = tmp_path / "trace.csv"
     constant_magnetization = change in {"missing_constant_observable", "legacy_tau_for_constant"}
     trace_path.write_text(
@@ -461,8 +500,13 @@ def plot_report() -> dict[str, Any]:
     fixtures = REPO_ROOT / "tests/fixtures"
     original = json.loads((fixtures / "ess.json").read_bytes())["cases"][0]["chains"]
     references = json.loads((fixtures / "diagnostic_plots.json").read_bytes())["cases"][0]["prefixes"]
-    missing = {"status": "unavailable", "value": None, "reason": "fixture_unavailable"}
-    estimated = {"status": "estimated", "value": 0.25}
+
+    def missing() -> dict[str, Any]:
+        return {"status": "unavailable", "value": None, "reason": "fixture_unavailable"}
+
+    def estimated() -> dict[str, Any]:
+        return {"status": "estimated", "value": 0.25}
+
     prefixes = []
     for reference in references:
         length = reference["draws_per_chain"]
@@ -474,11 +518,19 @@ def plot_report() -> dict[str, Any]:
             metrics[name] = {
                 "estimate": {"status": "estimated", "value": value},
                 "relative": value / retained,
-                "rate": {"status": "estimated", "value": value} if complete else missing,
+                "rate": {"status": "estimated", "value": value} if complete else missing(),
             }
         # Preserve an explicit missing tail in the plot/table instead of a sentinel.
         if length == 7:
-            metrics["tail"] = {"estimate": missing, "relative": None, "rate": missing}
+            metrics["tail"] = {"estimate": missing(), "relative": None, "rate": missing()}
+        quantiles: list[dict[str, Any]] = []
+        for label, probability in (("q05", 0.05), ("q50", 0.5), ("q95", 0.95)):
+            estimate = {"status": "estimated", "value": reference["estimates"][f"{label}_ess"]}
+            if length == 7 and label == "q05":
+                estimate = missing()
+            quantiles.append({"probability": probability, "mcse": estimated(), "ess": {"estimate": estimate}})
+        metrics["tail"]["lower"] = {"estimate": quantiles[0]["ess"]["estimate"].copy()}
+        metrics["tail"]["upper"] = {"estimate": quantiles[-1]["ess"]["estimate"].copy()}
         prefixes.append(
             {
                 "samples_per_chain": length,
@@ -494,10 +546,10 @@ def plot_report() -> dict[str, Any]:
                 },
                 "ranks": [{"chain_id": f"chain-{index}", "ranks": ranks} for index, ranks in enumerate(reference["ranks"])],
                 "ess": metrics,
-                "mean_mcse": estimated,
-                "pooled_sample_sd": estimated,
-                "quantiles": [{"probability": probability, "mcse": estimated} for probability in (0.05, 0.5, 0.95)],
-                "rhat": dict.fromkeys(("classical", "rank_normalized", "folded", "combined"), estimated),
+                "mean_mcse": estimated(),
+                "pooled_sample_sd": estimated(),
+                "quantiles": quantiles,
+                "rhat": {name: estimated() for name in ("classical", "rank_normalized", "folded", "combined")},
                 "single_chain": [
                     {
                         "chain_id": f"chain-{index}",
@@ -573,6 +625,8 @@ def test_rank_notebook_preserves_missing_values_and_matching_evidence(project: N
     manifest = json.loads((output / "manifest.json").read_bytes())
     assert manifest["report_sha256"] == hashlib.sha256(report_bytes).hexdigest()
     assert manifest["rank_prefix_per_chain"] == 31
+    assert sorted(manifest["figures"]) == ["ess_efficiency.png", "rank_overlays.png", "traces_acf.png"]
+    assert sorted(path.name for path in output.glob("*.png")) == sorted(manifest["figures"])
     for name in manifest["figures"]:
         assert (output / name).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     with (output / "efficiency.csv").open(encoding="utf-8", newline="") as stream:
@@ -658,6 +712,131 @@ def test_rank_notebook_renders_short_prefix_cadence_and_unavailable_chains(proje
         assert row["block_size"] == row["block_count"] == row["used_draws"] == row["standard_error"] == ""
 
 
+def test_plot_fixture_scalar_edits_are_local() -> None:
+    prefixes = plot_report()["runs"][0]["prefixes"]
+    full = prefixes[-1]
+    full["mean_mcse"]["value"] = 1.0
+    assert full["pooled_sample_sd"]["value"] == prefixes[0]["mean_mcse"]["value"] == 0.25
+    full["rhat"]["combined"]["value"] = 1.5
+    assert full["rhat"]["folded"]["value"] == 0.25
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["component", "maximum", "minimum", "missing_tail", "both_missing", "wrong_quantile", "missing_quantile", "blank_run", "reserved_chain"],
+)
+def test_plot_aggregate_and_identity_contracts(validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, change: str) -> None:
+    report = plot_report()
+    run = report["runs"][0]
+    full = run["prefixes"][-1]
+    if change == "component":
+        full["rhat"]["rank_normalized"] = {"status": "unavailable", "value": None, "reason": "constant"}
+    elif change == "maximum":
+        full["rhat"]["combined"]["value"] = 1.0
+    elif change == "minimum":
+        full["ess"]["tail"]["estimate"]["value"] *= 2
+    elif change in {"missing_tail", "both_missing"}:
+        del full["ess"]["tail"]["upper"]
+        if change == "both_missing":
+            del full["ess"]["tail"]["lower"]
+    elif change == "wrong_quantile":
+        full["quantiles"][-1]["ess"]["estimate"]["value"] *= 2
+    elif change == "missing_quantile":
+        del full["quantiles"][0]["ess"]
+    elif change == "blank_run":
+        run["run_id"] = " "
+    else:
+        run["chains"][0]["chain_id"] = "pooled reference"
+        for prefix in run["prefixes"]:
+            for field in ("ranks", "single_chain"):
+                prefix[field][0]["chain_id"] = "pooled reference"
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match=r"Combined R-hat|Tail ESS|uniquely identified runs|pooled reference"):
+        validate_plot_report(report, output)
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("observable", None),
+        ("observable", "energy\nmagnetization"),
+        ("units", "  "),
+        ("units", True),
+        ("scenario", 42),
+        ("scenario", ""),
+        ("model", None),
+        ("model", {}),
+        ("model", {"beta": True}),
+        ("model", {"beta": math.nan}),
+        ("model", {"beta": math.inf}),
+    ],
+)
+def test_plot_labels_rejected_before_publication(
+    validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, field: str, invalid: object
+) -> None:
+    report = plot_report()
+    report["runs"][-1][field] = invalid
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match=field):
+        validate_plot_report(report, output)
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("source_revision", json.loads("1e400")),
+        ("source_revision", "   "),
+        ("source_dirty", "unknown"),
+        ("source_dirty", 1),
+        ("crate_version", None),
+        ("run_id", "a\nb"),
+        ("chain_id", "c\td"),
+    ],
+)
+def test_plot_report_rejects_invalid_provenance_and_identifiers(
+    validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, field: str, value: object
+) -> None:
+    report = plot_report()
+    run = report["runs"][0]
+    if field == "chain_id":
+        run["chains"][0][field] = value
+    elif field == "run_id":
+        run[field] = value
+    else:
+        report[field] = value
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match=r"source_revision|source_dirty|crate_version|uniquely identified runs|chain ID"):
+        validate_plot_report(report, output)
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
+
+
+@pytest.mark.parametrize("invalid", [31.0, True, "31", None])
+def test_plot_prefix_inventory_requires_integer_counts(validate_plot_report: Callable[[dict[str, Any], Path], None], tmp_path: Path, invalid: object) -> None:
+    report = plot_report()
+    report["prefixes"][-1] = invalid
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match="Prefix inventory requires integer"):
+        validate_plot_report(report, output)
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
+
+
+def test_manual_rank_selection_rejects_float_before_rendering(tmp_path: Path) -> None:
+    notebook = REPO_ROOT / "notebooks/diagnostic_plots.ipynb"
+    source = next(cell["source"] for cell in json.loads(notebook.read_bytes())["cells"] if cell["id"] == "render-original-chain-rank-overlays")
+    source[source.index('rank_prefix = report["prefixes"][-1]\n')] = "rank_prefix = 7.0\n"
+    output = tmp_path / "figures"
+    previous = prior_plot_outputs(output)
+    with pytest.raises(ValueError, match="Rank prefix must be an integer"):
+        exec("".join(source), {"report": plot_report(), "output_dir": output})  # noqa: S102 - exercise the editable selection in the real cell.
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == previous
+
+
 @pytest.fixture(scope="module")
 def validate_plot_report() -> Callable[[dict[str, Any], Path], None]:
     """Execute the checked-in report validation cells in a fresh namespace."""
@@ -685,21 +864,26 @@ def prior_plot_outputs(output: Path) -> dict[str, bytes]:
 
 
 @pytest.mark.parametrize(
-    "trace_case",
+    ("trace_case", "origins"),
     [
-        pytest.param(((0, 1, 2, 3), 1, True), id="regular"),
-        pytest.param(((0, 1, 2, 3), 2, False), id="regular-mismatch"),
-        pytest.param(((0, 1, 3, 4), 1, False), id="irregular-mismatch"),
-        pytest.param(((0,), 1, True), id="singleton"),
+        pytest.param(((0, 1, 2, 3), 1, True), (2**63, 2**63), id="regular"),
+        pytest.param(((0, 1, 2, 3), 2, False), (2**63, 2**63), id="regular-mismatch"),
+        pytest.param(((0, 1, 3, 4), 1, False), (2**63, 2**63), id="irregular-mismatch"),
+        pytest.param(((0,), 1, True), (2**63, 2**63), id="singleton"),
+        pytest.param(((0, 1, 2, 3), 1, True), (0, 2**63), id="distant-starts"),
+        pytest.param(((0, 1, 2**63, 2**63 + 1), 1, False), (0, 0), id="sparse-wide-span"),
     ],
 )
 def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
-    project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trace_case: tuple[tuple[int, ...], int, bool]
+    project: NotebookProject,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trace_case: tuple[tuple[int, ...], int, bool],
+    origins: tuple[int, int],
 ) -> None:
     step_offsets, recording_interval, cadence_matches = trace_case
     trace = tmp_path / "trace.csv"
-    steps = tuple(2**63 + offset for offset in step_offsets)
-    rows = [f"{chain},{step},true,true,0,{index},{index}\n" for chain in range(2) for index, step in enumerate(steps)]
+    rows = [f"{chain},{origin + step},true,true,0,{index},{index}\n" for chain, origin in enumerate(origins) for index, step in enumerate(step_offsets)]
     trace.write_text("chain_id,step,accepted,proposed,log_prob,energy,magnetization\n" + "".join(rows), encoding="utf-8", newline="\n")
     report = tmp_path / "timing.json"
     report.write_text(
@@ -710,15 +894,15 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
                 "chains": [
                     {
                         "chain_id": chain,
-                        "samples": len(steps),
+                        "samples": len(step_offsets),
                         "recording_interval_steps": recording_interval,
                         "elapsed_seconds": 0.5,
                         "observables": [
-                            {"observable": "energy", "tau": 1.5 if len(steps) > 1 else None},
+                            {"observable": "energy", "tau": 1.5 if len(step_offsets) > 1 else None},
                             {
                                 "observable": "magnetization",
-                                "status": "estimated" if len(steps) > 1 else "unavailable",
-                                "tau": 1.5 if len(steps) > 1 else None,
+                                "status": "estimated" if len(step_offsets) > 1 else "unavailable",
+                                "tau": 1.5 if len(step_offsets) > 1 else None,
                             },
                         ],
                     }
@@ -734,6 +918,26 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
     monkeypatch.setenv("MCMC_DIAGNOSTICS_PATH", str(report))
     monkeypatch.setenv("MCMC_NOTEBOOK_OUTPUT_DIR", str(output))
     notebook = project.root / "notebooks/ising_trace_analysis.ipynb"
+    payload = json.loads(notebook.read_bytes())
+    xlabel = f"steps since {2**63}"
+    expected = list(step_offsets)
+    labels = ["chain 0", "chain 1"]
+    if origins[0] != origins[1]:
+        xlabel = "steps since each chain's first recorded step"
+        labels = [f"chain {index} (from step {origin})" for index, origin in enumerate(origins)]
+    elif step_offsets[-1] >= 2**53:
+        xlabel = "recorded draw index within each chain (step spacing omitted)"
+        expected = list(range(len(step_offsets)))
+    for cell in payload["cells"]:
+        if cell["id"] in {"plot-energy-by-chain", "plot-magnetization-by-chain"}:
+            cell["source"].extend(
+                [
+                    f"\nassert ax.get_xlabel() == {xlabel!r}\n",
+                    f"assert [line.get_label() for line in ax.lines] == {labels!r}\n",
+                    f"assert all(list(line.get_xdata(orig=False)) == {expected!r} for line in ax.lines)\n",
+                ]
+            )
+    notebook.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
     execution = project.execute(notebook)
     if not cadence_matches:
         assert execution.returncode == 1
@@ -745,7 +949,7 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
     with (output / "ising_ess_summary.csv").open(encoding="utf-8", newline="") as stream:
         estimates = list(csv.DictReader(stream))
     assert len(estimates) == 4
-    if len(steps) == 1:
+    if len(step_offsets) == 1:
         assert {row["status"] for row in estimates} == {"At least two samples are required."}
         assert {row["timing_status"] for row in estimates} == {"unavailable for analyzed samples"}
         assert all(row["ess_per_second"] == "" for row in estimates)
@@ -755,6 +959,42 @@ def test_ising_trace_accepts_unsigned_steps_and_checks_timing_cadence(
         estimates = list(csv.DictReader(stream))
     assert len(estimates) == 2
     assert all(float(row["rhat"]) == pytest.approx(math.sqrt(19 / 6)) for row in estimates)
+
+
+def test_ising_output_collision_preserves_trace_and_existing_figure(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = tmp_path / "figures"
+    source = output / "ising_ess_summary.csv"
+    write_ising_trace(source)
+    original = source.read_bytes()
+    figure = output / "ising_energy_trace.png"
+    figure.write_bytes(b"old figure")
+    monkeypatch.setenv("MCMC_TRACE_PATH", str(source))
+    monkeypatch.setenv("MCMC_NOTEBOOK_OUTPUT_DIR", str(output))
+    execution = project.execute(project.root / "notebooks/ising_trace_analysis.ipynb")
+    assert execution.returncode == 1
+    assert "overwrite an analysis input" in execution.report["error"]["message"]
+    assert source.read_bytes() == original
+    assert figure.read_bytes() == b"old figure"
+    assert not (output / "ising_rhat_summary.csv").exists()
+
+
+@pytest.mark.parametrize("name", ["manifest.json", "diagnostics.json"])
+def test_plot_report_alias_is_protected(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    output = tmp_path / "figures"
+    prior_plot_outputs(output)
+    source = output / name
+    original = json.dumps(plot_report()).encode("utf-8")
+    source.write_bytes(original)
+    monkeypatch.setenv("MCMC_DIAGNOSTICS_PATH", str(source))
+    monkeypatch.setenv("MCMC_NOTEBOOK_OUTPUT_DIR", str(output))
+    execution = project.execute(project.root / "notebooks/diagnostic_plots.ipynb")
+    if name == "manifest.json":
+        assert execution.returncode == 1
+        assert "overwrite the diagnostic report" in execution.report["error"]["message"]
+        assert (output / "rank_overlays.png").read_bytes() == b"prior figure"
+    else:
+        assert execution.returncode == 0, execution.report
+    assert source.read_bytes() == original
 
 
 def test_rank_notebook_keeps_previous_outputs_when_rendering_fails(project: NotebookProject, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

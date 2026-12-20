@@ -182,6 +182,66 @@ fn clippy_expect_without_reason(value: usize) -> f64 {
     value as f64
 }
 
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(
+    clippy::cast_precision_loss,
+    // reason = "commented out"
+)]
+fn multiline_expect_without_reason(value: usize) -> f64 {
+    value as f64
+}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(unused_variables, reason /* explanation */ = "intentional")]
+fn expect_with_comment_before_equals(unused: usize) {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(unused_variables, reason // explanation
+    = "intentional")]
+fn expect_with_line_comment_before_equals(unused: usize) {}
+
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(unused_variables /* reason = "commented out" */)]
+fn expect_with_only_commented_reason(unused: usize) {}
+
+// ruleid: mcmc.rust.expect-requires-reason
+#[expect(dead_code /* outer /* inner */ outer */)]
+fn expect_with_nested_comment_without_reason() {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(dead_code /* outer /* inner */ outer */, reason = "intentional")]
+fn expect_with_reason_after_nested_comment() {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(dead_code, reason /* outer /* inner */ outer */ = "intentional")]
+fn expect_with_nested_comment_before_equals() {}
+
+// ok: mcmc.rust.expect-requires-reason
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "demonstrate a documented outer lint expectation",
+)]
+fn documented_outer_expect(value: usize) -> f64 {
+    value as f64
+}
+
+mod inner_expect {
+    // ruleid: mcmc.rust.expect-requires-reason
+    #![expect(dead_code)]
+}
+
+mod multiline_inner_expect {
+    // ruleid: mcmc.rust.expect-requires-reason
+    #![expect(
+        dead_code,
+    )]
+}
+
+mod documented_inner_expect {
+    // ok: mcmc.rust.expect-requires-reason
+    #![expect(dead_code, reason = "demonstrate a documented inner lint expectation")]
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

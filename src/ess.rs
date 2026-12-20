@@ -11,7 +11,7 @@ use statrs::function::beta::beta_reg;
 use crate::{
     SplitRhatError,
     convergence::{RankedRhatInput, SplitRhatInput},
-    numerics::{compensated_sum, count_as_f64, sum_with_roundoff},
+    numerics::{CompensatedSum, compensated_sum, count_as_f64, sum_with_roundoff},
 };
 
 /// Invalid input or an unavailable multi-chain ESS/MCSE estimate.
@@ -157,13 +157,14 @@ impl AcceptedEstimator {
 
 /// Positive finite multi-chain ESS and its estimator/sample metadata.
 ///
-/// Supply at least two comparable, independently initialized post-warmup chains
-/// of equal length, with at least four finite draws each. Keep recording cadence,
+/// Supply `M >= 2` comparable, independently initialized post-warmup chains
+/// of equal length `N >= 4`, with finite draws. Keep recording cadence,
 /// units, observable, and warmup policy consistent; preserve repeated rejected
 /// states. Scalar slices cannot verify these sampling assumptions. Every original
 /// draw is checked, including odd middle draws omitted from split moments.
 ///
-/// Each chain contributes first/last `floor(N/2)` halves. Mean ESS uses raw
+/// Each chain contributes first/last `floor(N/2)` halves, retaining a total of
+/// `S = 2 * M * floor(N/2)` draws. Mean ESS uses raw
 /// retained values; bulk ESS pools and rank-normalizes those values with the
 /// same average-tie/normal-score conventions as [`crate::RankNormalizedSplitRhat`].
 /// Quantile cutoffs use all original draws before splitting, with linear type-7
@@ -171,8 +172,11 @@ impl AcceptedEstimator {
 ///
 /// Biased within-half autocovariances (divisor `n`, at every lag) are combined
 /// with unbiased half variances and between-half mean variation. Geyer's initial
-/// positive/monotone sequence, the extra final positive even lag, and finite-lag
-/// boundary follow [ArviZ 0.22.0](https://github.com/arviz-devs/arviz/blob/v0.22.0/arviz/stats/diagnostics.py).
+/// positive/monotone sequence and the finite-lag boundary follow
+/// [ArviZ 0.22.0](https://github.com/arviz-devs/arviz/blob/v0.22.0/arviz/stats/diagnostics.py#L623-L642).
+/// The final tested pair contributes its even term once if the pair sum
+/// is nonnegative or the even term is positive. Otherwise it contributes
+/// zero. A retained even term can therefore be negative.
 /// The estimated time is bounded below by `1/log10(S)`, so ESS can exceed `S`
 /// but is capped at `S * log10(S)`. [`Self::is_regularized`] reports this cap.
 /// This regularization differs from the existing single-chain mean ESS contract.
@@ -186,8 +190,11 @@ impl AcceptedEstimator {
 /// computable variation here. Extreme-range results can intentionally differ.
 ///
 /// Autocovariances are computed on demand through the reference stopping rule.
-/// With `K` inspected lags, cost is `O(S * K)` time and `O(S)` space, worst-case
-/// `K = floor(N/2)`. Counts are bounded by the shared `2^50` rank/count contract.
+/// The lag calculation takes `O(S * K)` time for `K` inspected lags, up to
+/// `floor(N/2)`. Bulk ESS first sorts the `S` retained draws in `O(S log S)`
+/// time. Quantile ESS sorts all `M * N` original draws in `O(MN log(MN))`
+/// time. Auxiliary storage is linear in the draw count. The retained pool
+/// is bounded by `2^50` and the platform's rank workspace capacity.
 /// Estimates require sufficiently long, stationary, reversible traces and
 /// summable correlations. A finite output does not prove convergence, adequate
 /// information, target correctness, or existence of population moments.
@@ -772,11 +779,12 @@ fn estimate_input(
 ) -> Result<EssEstimate, MonteCarloError> {
     match estimator {
         AcceptedEstimator::Mean => {
-            estimate_values(&retained(input).collect::<Vec<_>>(), input, estimator)
+            estimate_values(&mut retained(input).collect::<Vec<_>>(), input, estimator)
         }
-        AcceptedEstimator::Bulk => estimate_values(&input.normal_scores(), input, estimator),
+        AcceptedEstimator::Bulk => estimate_values(&mut input.normal_scores(), input, estimator),
         AcceptedEstimator::Quantile(p) => {
-            estimate_quantile(input, p, quantile(&sorted_original(input), p))
+            let cutoff = quantile(&sorted_original(input), p);
+            estimate_quantile(input, p, cutoff)
         }
     }
 }
@@ -791,11 +799,11 @@ fn estimate_quantile(
     p: QuantileProbability,
     cutoff: f64,
 ) -> Result<EssEstimate, MonteCarloError> {
-    let indicators: Vec<_> = retained(input).map(|x| f64::from(x <= cutoff)).collect();
+    let mut indicators: Vec<_> = retained(input).map(|x| f64::from(x <= cutoff)).collect();
     if indicators.iter().all(|&x| x == indicators[0]) {
         return Err(MonteCarloError::DegenerateIndicator);
     }
-    estimate_values(&indicators, input, AcceptedEstimator::Quantile(p))
+    estimate_values(&mut indicators, input, AcceptedEstimator::Quantile(p))
 }
 
 /// Common shifted scaling; physical units are restored only for mean MCSE.
@@ -852,34 +860,38 @@ impl ScaledSamples {
     reason = "detect represented constancy before variance arithmetic"
 )]
 fn estimate_values(
-    values: &[f64],
+    values: &mut [f64],
     input: &RankedRhatInput<'_>,
     estimator: AcceptedEstimator,
 ) -> Result<EssEstimate, MonteCarloError> {
     let scaling = ScaledSamples::new(values)?;
     let n = input.samples_per_chain() / 2;
     let n_float = count_as_f64(n);
-    let mut centered = Vec::with_capacity(values.len());
+    // Each caller supplies disposable scratch. Retain the pooled origin before centering.
+    let origin = values[0];
     let mut means = Vec::with_capacity(2 * input.chains().len());
-    let mut variances = Vec::with_capacity(means.capacity());
-    for (index, half) in values.chunks_exact(n).enumerate() {
+    let mut variances = CompensatedSum::default();
+    for (index, half) in values.chunks_exact_mut(n).enumerate() {
         let anchor = half[0];
         let delta = |x| scaling.difference(x, anchor) / scaling.scale;
         let mean = compensated_sum(half.iter().map(|&x| delta(x))) / n_float;
-        let start = centered.len();
-        centered.extend(half.iter().map(|&x| delta(x) - mean));
-        let variance = compensated_sum(centered[start..].iter().map(|x| x * x)) / n_float;
-        if !variance.is_finite() || (variance <= 0.0 && half.iter().any(|&x| x != anchor)) {
+        let mut varies = false;
+        for x in &mut *half {
+            varies |= *x != anchor;
+            *x = delta(*x) - mean;
+        }
+        let variance = compensated_sum(half.iter().map(|x| x * x)) / n_float;
+        if !variance.is_finite() || (variance <= 0.0 && varies) {
             return Err(MonteCarloError::UnresolvedVariance {
                 chain_index: index / 2,
                 half: index % 2,
             });
         }
-        means.push(scaling.difference(anchor, values[0]) / scaling.scale + mean);
-        variances.push(variance);
+        means.push(scaling.difference(anchor, origin) / scaling.scale + mean);
+        variances.add(variance);
     }
     let m = count_as_f64(means.len());
-    let variance_sum = compensated_sum(variances);
+    let variance_sum = variances.total();
     if variance_sum <= 0.0 {
         return Err(MonteCarloError::NoWithinChainVariation);
     }
@@ -891,7 +903,7 @@ fn estimate_values(
     let marginal = biased_within + between;
     positive(marginal)?;
     let rho = |lag| {
-        let covariance = compensated_sum(centered.chunks_exact(n).map(|half| {
+        let covariance = compensated_sum(values.chunks_exact(n).map(|half| {
             compensated_sum(half.iter().zip(&half[lag..]).map(|(a, b)| a * b)) / n_float
         })) / m;
         1.0 - (within - covariance) / marginal
@@ -1035,7 +1047,13 @@ fn quantile(sorted: &[f64], p: QuantileProbability) -> f64 {
         return lower.midpoint(upper);
     }
     if lower.is_sign_negative() == upper.is_sign_negative() {
-        (upper - lower).mul_add(fraction, lower)
+        // Anchor at the nearer endpoint. A rounded span near a power of two
+        // can otherwise include the upper observation in the indicator.
+        if fraction > 0.5 {
+            (lower - upper).mul_add(1.0 - fraction, upper)
+        } else {
+            (upper - lower).mul_add(fraction, lower)
+        }
     } else if lower >= -1.0 && upper <= 1.0 {
         let (span, roundoff) = sum_with_roundoff(upper, -lower);
         if roundoff == 0.0 {

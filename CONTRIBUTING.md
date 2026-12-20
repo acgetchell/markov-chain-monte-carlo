@@ -93,7 +93,7 @@ Windows needs Git for Windows' `bin` directory, containing `bash.exe` and `sh.ex
 
 ### Declarations and installation
 
-The published `research-repo-tools==0.3.6` package owns setup and checked execution. It installs the declared Python, Rust 1.100.1 components/targets, and Cargo
+The published `research-repo-tools==0.3.7` package owns setup and checked execution. It installs the declared Python, Rust 1.100.1 components/targets, and Cargo
 tools in isolated managed locations. It supplies Just through its pinned `rust-just` dependency, installs a persistent user command with uv, and configures
 shell PATH. Open a new terminal if setup reports a PATH change.
 
@@ -109,7 +109,8 @@ before tagging. See [the release procedure](docs/RELEASING.md).
 | --- | --- |
 | uv | `[tool.uv].required-version` in `pyproject.toml` |
 | Python | Installed shared baseline; `.python-version` and `project.requires-python` are checked mirrors |
-| Rust and components, including coverage tools | `rust-toolchain.toml` |
+| Rust compiler and crate MSRV | RRT's Rust channel, mirrored in `rust-toolchain.toml` and `Cargo.toml` |
+| Rust components and targets, including coverage tools | `rust-toolchain.toml` |
 | Cargo tools | `[tool.research-repo-tools.toolchain.cargo]` in `pyproject.toml` |
 | Release binaries (dprint, rumdl, Gitleaks, OSV-Scanner) | `[tool.research-repo-tools.toolchain.binaries]` in `pyproject.toml` |
 | Python tools and shared package | Dependency groups and `uv.lock` |
@@ -119,12 +120,12 @@ Managed Rust/Cargo installations live under `~/.cache/research-repo-tools`; set 
 short path on Windows. Normal recipes select the checked tool paths through `toolchain run`.
 
 To adopt a newer published shared package and its Python baseline, run `just shared-python-plan VERSION`, review the preview, then run
-`just shared-python-update VERSION`. These standalone commands take the RRT package version and work outside the old environment. The apply step updates both
-package pins, the Python mirrors, the lockfile, the environment, and the notebook kernel. Align `dependency-sources.toml` with the exact pin after applying.
+`just shared-python-update VERSION`. These commands run outside the old environment. Review the dev, notebook and tooling pins, Python mirrors, Rust channel
+and MSRV in the preview. The apply step also refreshes the lockfile, environment and notebook kernel. Align `dependency-sources.toml` with the exact pin.
 See [the adoption checklist](docs/dev/DEVELOPING.md#adopt-a-shared-tooling-release) for the isolated runners and Dependabot workflow.
 
-The main Python 3.15 environment includes Semgrep. Its exact dependency pin, native-wheel requirement, and compatibility overrides live in the root
-`pyproject.toml` and `uv.lock`. `just update-python-dependencies`, security scans, and Dependabot use that shared lockfile. Shared scan and fixture commands own
+The Python 3.15 dev group requests RRT's `semgrep` extra. The root `pyproject.toml` requires a native wheel and `uv.lock` selects the exact scanner.
+Use `just semgrep-validate` after editing rules. `just update-python-dependencies`, security scans and Dependabot use the shared lockfile. RRT handles
 the Linux stack-limit workaround required by Semgrep on Python 3.15. Local and SARIF validation use the same `just semgrep` recipe.
 
 Git, Bash/sh, the native compiler/linker, uv, and jq remain external prerequisites. Release discovery/publication additionally needs an authenticated
@@ -500,8 +501,9 @@ descriptions or review notes instead.
 - [ ] Doctests pass (`cargo test --doc`)
 - [ ] Relevant `docs/*.md` updated
 - [ ] No long-form API/contract content duplicated between the README and `src/lib.rs //!`; short landing-summary overlap is fine
-- [ ] `just check` passes (`fmt-check`, `clippy`, `python-check`, `notebook-lint`, `validate-json`, `yaml-check`, `action-lint`, `actions-check`, `zizmor`,
-      `justfile-fmt-check`, `toml-fmt-check`, `toml-lint`, `markdown-check`, `spell-check`, `release-version-check`, `semgrep`, `semgrep-test`)
+- [ ] `just check` passes (`fmt-check`, `clippy`, `python-check`, `notebook-lint`, `validate-json`, `yaml-check`, `action-lint`, `actions-check`,
+      `workflow-allowlist-check`, `zizmor`, `justfile-fmt-check`, `toml-fmt-check`, `toml-lint`, `markdown-check`, `spell-check`, `changelog-check`,
+      `release-version-check`, `performance-check`, `semgrep`, `semgrep-test`). See the [lint subset](docs/dev/DEVELOPING.md#validation).
 - [ ] `just security` passes (OSV dependency audit and Gitleaks secret scan); resolve all findings before submitting the PR
 - [ ] Commit message follows the Conventional Commits format above
 
@@ -559,14 +561,15 @@ The full release procedure lives in [`docs/RELEASING.md`](docs/RELEASING.md). Hi
 2. Set `TAG` and run `just update-version "$TAG"`, then `just changelog-release "$TAG"` using the prepared citation date and committed history.
 3. Run `just release-dependency-builds` and `just performance-release`. Review both trials against the predeclared selection, then preview and publish
    the [README performance table and assets](docs/BENCHMARKING.md#release-preparation-and-readme-publication) with `just performance-readme`.
-4. Run `just release-version-check`, `just security`, and `just ci`. Commit the reviewed files, then run `just release-preflight`,
-   `just publish-check`, and `just review origin/main` on the clean preparation commit.
+4. Review the candidate, run `just release-version-check`, and commit the reviewed files. On the clean preparation commit, run
+   `just release-preflight` and `just publish-check`, followed by `just security`, `just ci`, and `just review origin/main`.
 5. Push the reviewed branch and open the release PR. After merge, sync `main` and verify the trusted CI run for the exact release commit.
    Run `just release-evidence` before `just tag "$TAG"`. Inspect the annotated tag and push it.
-6. Run `just release-stage` to attach the four reviewed files to the prepared draft, then `just release-benchmarks "$TAG"` to verify the original acquisition.
-   Inspect the draft, freeze the receipt with `just release-review "$TAG"`, and run `just release-publish "$TAG"`. Run `just release-upload "$TAG"` with that
-   reviewed acceptance, then approve the crates.io deployment. Run `just release-verify "$TAG"` and complete the guide's downstream/Zenodo checks before
-   deleting the release branch.
+6. [Verify the original draft](docs/RELEASING.md#23-verify-the-original-draft). Follow the guide's backup procedure for each handoff.
+   Run `just release-stage` and `just release-benchmarks "$TAG"`. Wait for `verify` and `confirm-draft` to pass in the same authorized attempt.
+7. Inspect the draft and all four assets, record acceptance with `just release-review "$TAG"`, then run `just release-publish "$TAG"`.
+   Preserve the original publication receipt before `just release-upload "$TAG"`. Approve the crates.io deployment and run `just release-verify "$TAG"`.
+   Complete the downstream and Zenodo checks before deleting the release branch.
 
 Doc-only changes still require a version bump on crates.io, so prefer to land documentation updates **before** publishing.
 

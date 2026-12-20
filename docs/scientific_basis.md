@@ -58,7 +58,8 @@ worked usage. The [proposal-validation guide](VALIDATING_PROPOSALS.md) owns kern
   reverse availability. It is distinct from any bias or additional target term.
 - Numerical values use `f64` arithmetic, preferring fused multiply-add where a formula permits one rounding. Compensated sums retain the separate
   operations needed to recover rounding error. When a finite Hastings correction opposes the target difference, the acceptance calculation pairs opposing
-  terms first and retains rounding errors to recover small residuals. Log-space acceptance avoids exponentiating tiny probabilities. Target log weights
+  terms first and uses [Dekker's FastTwoSum](../REFERENCES.md#ref-27) to retain addition errors. Log-space acceptance avoids exponentiating tiny
+  probabilities. The generator's finite set of open-interval draws still limits the smallest attainable uniform variate. Target log weights
   and proposal log ratios may be finite or negative infinity. `NaN` and positive infinity produce errors. A `NaN` assembled acceptance ratio, including
   `-inf - (-inf)`, rejects the move.
 - Production diagnostics refer to one observable after discarded warmup unless a method explicitly compares multiple chains. Preserve repeated states from
@@ -122,7 +123,7 @@ scale = clamp(exp(log_scale), min_scale, max_scale)
 The gain-times-error addition uses `f64::mul_add`, rounding the product and sum once before clamping. This can change the last bits of the tuned scale and
 subsequent seeded trajectories compared with separate multiplication and addition. Same-build warmup chunking preserves the schedule and RNG stream.
 
-This is a bounded acceptance-indicator Robbins-Monro scale update, related to the acceptance-probability scaling updates discussed in
+This is a bounded acceptance-indicator [Robbins–Monro](../REFERENCES.md#ref-25) scale update, related to the acceptance-probability scaling updates discussed in
 [Andrieu and Thoms (2008)](../REFERENCES.md#ref-12), section 5.1.2. It does not estimate a covariance matrix or implement the full
 Haario adaptive Metropolis algorithm. The gain exponent is fixed at 0.6; the target rate and bounds are explicit caller choices, not universal optima.
 
@@ -208,7 +209,7 @@ for a particular run length.
 ### Binning analysis
 
 `BinningAnalysis` accumulates neighboring samples into a hierarchy of nonoverlapping blocks with sizes `1, 2, 4, ...`. Each level applies
-[Welford accumulation](#online-statistics) to completed block means and pairs adjacent means to feed the next level. For block size `b`, there are
+[Welford accumulation](#online-statistics) to completed block means and combines adjacent block sums. For block size `b`, there are
 `floor(N / b)` completed blocks. A trailing incomplete block contributes only at finer levels where it is complete, so different levels can summarize
 different retained prefixes. The original samples are not stored; memory grows as `O(log N)`.
 
@@ -315,7 +316,8 @@ and a suitable central limit theorem; finite estimates from Cauchy or other heav
 For finite `p` strictly in `(0,1)`, it estimates indicator ESS, then beta quantiles at `0.1586553` and `0.8413447` with shapes
 `a = ESS*p + 1`, `b = ESS*(1-p) + 1`. If those beta probabilities are `a_low` and `a_high`, select one-based original pooled order statistics
 `max(floor(T*a_low),1)` and `min(ceil(T*a_high),T)`, where `T` includes odd middle draws. Half their separation is MCSE in original units.
-`quantile()` reports the pooled linear type-7 point estimate; `interval()` preserves the selected uncertainty bounds and `effective_sample_size()`
+`quantile()` reports the pooled linear [type-7 point estimate](../REFERENCES.md#ref-26). `interval()` preserves the selected uncertainty bounds and
+`effective_sample_size()`
 identifies the indicator probability and both sample counts. These bounds approximate uncertainty in the estimated quantile, not posterior spread,
 simultaneous coverage, or MCSE for arbitrary nonlinear functionals.
 
@@ -338,7 +340,7 @@ including explicit policy differences for tied and degenerate data.
 [Vehtari et al., Sections 3.2, 4.1, and 4.3](../REFERENCES.md#ref-14), [Geyer's sequence estimators](../REFERENCES.md#ref-8), and
 [ArviZ 0.22.0's implementation](../REFERENCES.md#ref-19). It accepts borrowed, equal-length finite chains: at least two original chains and four
 draws each. These minima make the calculation defined, not reliable. Shared parsing checks every original draw, including omitted middle draws,
-and rejects unsupported pooled counts before allocation (`2^50` retained precision bound, with original and retained lengths also fitting `usize`).
+and rejects unsupported pooled counts before allocation (`2^50` retained precision bound, with both pooled buffers fitting platform allocation limits).
 Warmup removal, independent initialization, cadence, units, observable selection, and precision thresholds remain caller responsibilities.
 
 Each original chain contributes its first and last `floor(N/2)` halves. With `m` halves of `n` draws, biased autocovariance uses divisor `n` at every lag;
@@ -354,10 +356,12 @@ The three estimator identities transform draws before those moments:
 - `EssEstimator::Quantile(p)` uses `x <= cutoff` indicators; the linear type-7 cutoff includes **all original draws before splitting**.
   Reject nonfinite probabilities and endpoints; it is not an ESS of a filtered tail subset.
 
-The initial positive sequence starts with `rho[0]+rho[1]`. Subsequent pairs follow ArviZ's strict `t < n-3` loop boundary, retain an extra positive
-even lag after the last accepted pair, and enforce a nonincreasing initial monotone sequence. The resulting time is bounded below by `1/log10(S)`
-for retained count `S`; ESS is `S/tau`, capped at `S*log10(S)`. Antithetic relative ESS can exceed one; `is_regularized()` reports when the time bound
-changes the estimate. This finite-lag/regularization contract differs from the unchanged single-chain integrated-time method, which requires an
+The initial positive sequence starts with `rho[0]+rho[1]`. Subsequent pairs follow ArviZ's strict `t < n-3` loop boundary.
+The initial monotone sequence makes the preceding pair sums nonincreasing. The final tested pair contributes its even term once if the pair sum
+is nonnegative or the even term is positive. Otherwise it contributes zero. A positive pair sum can therefore retain a negative even term.
+For retained count `S`, the time is bounded below by `1/log10(S)`, so ESS is `S/tau`, capped at `S*log10(S)`.
+Antithetic relative ESS can exceed one. `is_regularized()` reports when the time bound changes the estimate.
+This finite-lag/regularization contract differs from the unchanged single-chain integrated-time method, which requires an
 observed nonpositive pair and has no ESS cap. Direct autocovariances stop on demand, costing `O(S*K)` time and `O(S)` space for `K` inspected lags;
 the worst case inspects order `floor(N/2)` lags.
 
@@ -408,8 +412,11 @@ M2 = M2_old + delta * (x - mean)
 ```
 
 The implementation retains the rounding error of the running mean so deviations can resolve variation between nearby measurements. It uses a fused
-multiply-add for the `M2` update. For tiny observations it rescales by a common power of two before squaring. Standard deviations and standard errors
-are converted back to sample units after the square root, so they can remain positive when the variance rounds to zero. Finite inputs can still overflow
+multiply-add for the `M2` update. Coarser levels retain block sums as nonoverlapping floating-point components.
+For a new block sum `X`, block size `b`, and total `S` from `n` previous blocks, the two deviations are `(nX-S)/(bn)` and `(nX-S)/(b(n+1))`.
+Subtracting the sums before rounding the difference preserves small terms shared offsets can hide.
+Power-of-two scaling protects tiny differences through division and squaring. Standard deviations and standard errors are converted back to sample
+units after the square root, so they can remain positive when the variance rounds to zero. Finite inputs can still overflow
 intermediate arithmetic. A failed update leaves the accumulator unchanged. Batch
 accumulation retains earlier successful samples.
 
@@ -446,9 +453,10 @@ Signed zeros tie, and discrete observations retain their ties without random jit
 subtraction or squaring. Strictly monotone transformations preserve the result, up to rounding, when they preserve represented ties and ordering.
 Converting integers beyond `2^53` to `f64` can merge distinct observations; this API cannot recover distinctions already lost by the caller.
 
-Rank positions use integer indices. Retained counts above `2^50` (or overflowing `usize`) return `SplitRhatError::TooManyRankedSamples` before allocation,
+Rank positions use integer indices. Retained counts above `2^50` or impossible buffer layouts return `SplitRhatError::TooManyRankedSamples` before allocation,
 keeping average ranks and fractional offsets exactly representable. The error preserves the original chain count, retained half length, and effective
-limit `min(2^50, usize::MAX)`, including when the pooled count overflows. Normal quantiles use [Wichura's AS 241](../REFERENCES.md#ref-18), evaluated in the
+limit, the smaller of `2^50` and the number of `(usize, f64)` pairs that fit in `isize::MAX` bytes. The unsplit draw buffer must also fit.
+Normal quantiles use [Wichura's AS 241](../REFERENCES.md#ref-18), evaluated in the
 lower tail and reflected to avoid subtracting probabilities near one. Scores feed the existing scaled, compensated variance calculation. As with the classical
 estimator, any constant half returns `ConstantSplitChain`, nonconstant but unresolvable variance returns `UnresolvedVariance`, and an unrepresentable final
 ratio returns `NumericalFailure`. This conservative constant-half policy is stricter than references that only reject a zero pooled within-chain variance.

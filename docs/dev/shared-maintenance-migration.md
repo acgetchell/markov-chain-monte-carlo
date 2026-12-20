@@ -1,10 +1,24 @@
 # Shared maintenance adoption
 
-MCMC pins the published `research-repo-tools==0.3.6` registry distribution.
-The tooling group and shared notebook extra use the same exact version; `uv.lock`
+MCMC pins the published `research-repo-tools==0.3.7` registry distribution.
+The dev, tooling and notebook groups use the same exact version. `uv.lock`
 records PyPI wheel/sdist hashes. No sibling checkout, editable package, local wheel,
 or private import is needed. This completes the initial local extraction planned in #166
 after #164; hosted CI and the first live release-asset pair remain separate evidence.
+
+## v0.3.7 adoption
+
+The dev group selects RRT's Semgrep extra and shared compatibility constraints. Semgrep 1.190.0 allows the lock to select OpenTelemetry 1.45.3
+and 0.66b3 instrumentation without the five overrides tracked in [#205](https://github.com/acgetchell/markov-chain-monte-carlo/issues/205).
+See the corresponding [mcmc-learned-proposals change](https://github.com/acgetchell/mcmc-learned-proposals/issues/49).
+Semgrep also pins the Python 3.15 Windows dependency `pywin32==312` directly.
+
+For [#255](https://github.com/acgetchell/markov-chain-monte-carlo/issues/255), RRT supplies the Rust channel and root MSRV, exact Actions previews
+and the final live draft confirmation. The [release controller](release-flow-integration.md) verifies both benchmark jobs on one attempt and can
+recover transient draft reads and failed receipt retention. Both benchmark declarations use RRT's
+[Cargo build fingerprint](https://github.com/acgetchell/research-repo-tools/issues/344) for new acquisitions.
+The release probe still compares [complete Criterion lock records](https://github.com/acgetchell/research-repo-tools/issues/375).
+The Just recipes select the [original v0.5.3 policy](https://github.com/acgetchell/research-repo-tools/issues/376) only for its retained report.
 
 ## v0.3.6 adoption
 
@@ -150,7 +164,7 @@ are needed.
 | Scanner-only setup | v0.3.1 replaces the Python heredoc with shared selection, installation and environment export. Scanner choice and workflow permissions remain local. |
 | Draft preparation | Adopted the installed `release assets plan` and authenticated shared writer from la-stack v0.5.4; retired `tooling/prepare_release.py`. Package/source and receipt policy remain declarative. |
 | Release title, notes and immutability | Adopted shared publishing declarations; removed the superseded local notes shell checker. |
-| Retained benchmark handoff | RRT 0.3.6 retains the acquisition, stages it with the signed crate and freezes the reviewed inventory. MCMC declares the paired workload and README selection. |
+| Retained benchmark handoff | RRT retains the acquisition, stages it with the signed crate and confirms the live draft inventory. MCMC declares the paired workload and README selection. |
 | Isolated release runtime | RRT records and authenticates the locked runtime for the hosted release jobs. Staging resumes in the stable controller selected by the shared Just recipe. |
 | Evidence recipe arguments and example provenance | Thin consumer wiring supplies package/source assertions and MCMC build-time provenance to shared commands. |
 | Frozen v1 report guard | The original integration retained the local guard. The v0.3.2 adoption retired it and uses the shared validator for active inventories. |
@@ -441,7 +455,7 @@ Ruff and Ty infer their targets from project metadata, replacing two redundant t
 and local pin assertions. `python-typecheck` runs the shared drift check before Ty.
 
 `shared-python-plan VERSION` and `shared-python-update VERSION` expose the upstream standalone preview and apply commands without starting the old environment.
-A future package release can therefore carry its Python baseline, both package pins, lockfile, environment, and notebook kernel into MCMC together.
+A future package release can therefore carry its Python baseline, package pins, lockfile, environment and notebook kernel into MCMC together.
 The registry-only release jobs select a package-compatible interpreter without a numeric Python override. Their separate package pins and resolution cutoffs
 remain reviewed release inputs and must be aligned when adopting another shared release.
 

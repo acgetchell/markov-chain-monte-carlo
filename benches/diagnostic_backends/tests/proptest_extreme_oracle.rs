@@ -68,10 +68,11 @@ fn full_range_binary64_values_match_exact_rational_acf() {
         }
         let raw = arima::acf::acf(&samples, Some(n - 1), false)
             .unwrap_or_else(|error| panic!("diagnostic fixture failed: {error:?}"));
-        if raw
-            .iter()
-            .zip(&expected)
-            .any(|(&a, &e)| !a.is_finite() || (a - e).abs() > 1e-13)
+        if raw.len() != expected.len()
+            || raw
+                .iter()
+                .zip(&expected)
+                .any(|(&a, &e)| !a.is_finite() || (a - e).abs() > 1e-13)
         {
             raw_arima_failures += 1;
         }

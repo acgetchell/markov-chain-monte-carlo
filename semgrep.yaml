@@ -523,9 +523,20 @@ rules:
         - "/examples/**/*.rs"
       exclude:
         - "/tests/semgrep/**"
-    patterns:
-      - pattern-regex: '^\s*#\s*\[\s*expect\s*\([^\]\n]*\)\s*\]'
-      - pattern-not-regex: '\breason\s*='
+    # Rust block comments nest. Treat each complete comment as whitespace
+    # both inside the attribute and between reason and its equals sign.
+    pattern-regex: |-
+      (?mx)
+      (?(DEFINE)
+        (?<BLOCK> /\* (?: [^*/]++ | /(?!\*) | \*(?!/) | (?&BLOCK) )*+ \*/ )
+        (?<COMMENT> //[^\n]*+ | (?&BLOCK) )
+      )
+      ^[ \t]*\#\s*!?\s*\[\s*expect\s*\(
+      (?:
+        (?&COMMENT)
+        | (?! \breason (?: \s++ | (?&COMMENT) )* = ) [^/\]\)]
+      )*
+      \)\s*\]
 
   - id: mcmc.github-actions.external-action-sha-pinned
     languages:

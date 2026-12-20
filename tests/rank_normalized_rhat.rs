@@ -18,9 +18,21 @@ fn arviz_fixtures_match_component_not_maximum() {
     let tolerance = fixture["reference"]["relative_tolerance"].as_f64().unwrap();
     assert!(tolerance > 0.0 && tolerance <= 5e-13);
     let cases = fixture["cases"].as_array().unwrap();
-    assert!(
-        !cases.is_empty(),
-        "the independent oracle must exercise cases"
+    let mut names: Vec<_> = cases
+        .iter()
+        .map(|case| case["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "asymmetric",
+            "discrete_counts",
+            "odd_middle",
+            "pooled_ties",
+            "scale_only",
+            "separated"
+        ]
     );
     for case in cases {
         let chains: Vec<Vec<f64>> = case["chains"]
@@ -46,6 +58,9 @@ fn arviz_fixtures_match_component_not_maximum() {
         assert_eq!(actual.chain_count(), chains.len());
         assert_eq!(actual.samples_per_chain(), chains[0].len());
         assert_eq!(actual.samples_per_split_chain(), chains[0].len() / 2);
+        if case["name"] == "scale_only" {
+            assert!(case["combined_reference"].is_number());
+        }
         if let Some(combined) = case["combined_reference"].as_f64() {
             assert!(combined > 1.9);
             assert!(

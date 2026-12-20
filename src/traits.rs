@@ -717,6 +717,10 @@ impl<S, T: Target<S> + ?Sized> Target<S> for &T {
 
 /// Proposal distribution for generating new states by value.
 ///
+/// Construct the candidate without changing the current state, including
+/// through shared interior mutability. Rejection drops the candidate and
+/// assumes the original state and its cached log probability still agree.
+///
 /// This trait returns a proposed state by value.  Implementations for small
 /// state spaces often clone and modify the current state internally, but the
 /// trait itself does not require `S: Clone`.  For state spaces where allocating
@@ -940,9 +944,11 @@ impl<S, P: ProposalMut<S> + ?Sized> ProposalMut<S> for &mut P {
 /// successful forward and reverse moves.
 ///
 /// This is useful for combinatorial state spaces where the log-probability
-/// delta is cheap to compute from a concrete move descriptor.  If `commit`
-/// returns an error, it must be failure-atomic: either the accepted move is
-/// applied completely, or `state` is restored before returning `Err`.
+/// delta is cheap to compute from a concrete move descriptor. Implementations
+/// of [`commit`](Self::commit) must restore `state` before returning `Err` or
+/// unwinding. Unchecked stepping relies on this guarantee. Checked stepping
+/// additionally restores a clone of the state on failure, which requires an
+/// isolated snapshot. Neither path rolls back the proposal or RNG.
 ///
 /// Implement [`no_plan_info`](Self::no_plan_info) when planning may select a
 /// move family before discovering that no concrete site exists.  [`crate::Chain`]
@@ -1122,7 +1128,7 @@ pub trait DelayedProposal<S> {
     /// This method is called only after the Metropolis-Hastings decision has
     /// accepted `plan`.  On error, implementations must restore `state` before
     /// returning so the chain's state and cached log-probability remain
-    /// synchronized.  [`crate::Chain`] cannot repair a partially applied
+    /// synchronized.  Unchecked stepping cannot repair a partially applied
     /// failed commit without an implementation-provided rollback token, so
     /// failure atomicity is part of this trait's correctness contract.
     /// The same guarantee applies if `commit` unwinds. Checked delayed stepping

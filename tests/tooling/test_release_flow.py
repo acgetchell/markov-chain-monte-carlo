@@ -20,6 +20,7 @@ WORKFLOW = ROOT / ".github/workflows/prepare-release.yml"
         ("release-preflight", "workflow preflight", []),
         ("release-stage", "workflow stage", ["--recover-draft", "17", "23"]),
         ("release-benchmarks", "workflow benchmarks", ["v0.5.4", "--recover-run", "53"]),
+        ("release-benchmarks", "workflow benchmarks", ["v0.5.4", "--resume-fetch", "53"]),
         ("release-inspect", "workflow inspect", ["v0.5.4"]),
         ("release-review", "workflow review", ["v0.5.4"]),
         ("release-publish", "workflow publish", ["v0.5.4"]),
@@ -51,6 +52,15 @@ def test_draft_policy_names_the_original_workflow_jobs_and_journals() -> None:
     assert writer["steps"][-1]["if"] == writer["steps"][-2]["if"] == "always()"
     assert "draft-state/*" in writer["steps"][-1]["with"]["path"]
     assert "draft-state/draft-receipt.json" in writer["steps"][-2]["with"]["path"]
+
+
+def test_draft_confirmation_allows_the_full_github_read_budget() -> None:
+    workflow = yaml.safe_load((WORKFLOW.parent / "release-benchmarks.yml").read_bytes())
+    confirm = workflow["jobs"]["confirm-draft"]
+    # RRT 0.3.7 reads release, assets, tag ref and at most five tag objects.
+    # Leave room for setup, retry delays and the transient-read marker.
+    read_minutes = (3 + 5) * 3 * 10
+    assert confirm["timeout-minutes"] >= read_minutes + 30
 
 
 def test_publication_event_and_registry_dispatch_bind_the_original_receipts() -> None:
