@@ -73,6 +73,10 @@ impl DiscreteProposalEndpoint {
 /// Use [`from_counts`](Self::from_counts) when the forward and reverse
 /// move-family selection probabilities are equal and cancel.
 ///
+/// With `serde`, the two endpoints are stored with exact weight bits and site
+/// counts. Deserialization calls [`Self::from_endpoints`] to validate both roles,
+/// including the permitted zero reverse mass.
+///
 /// # Examples
 ///
 /// ```
@@ -1154,6 +1158,9 @@ pub trait DelayedProposal<S> {
     /// Produce telemetry metadata for `plan`.
     ///
     /// This hook is observational and must not affect transition mechanics.
+    /// [`crate::Chain::step_delayed_with_error_info`] and its checked variant
+    /// also call it when a concrete plan fails scoring or ratio evaluation.
+    /// It must work on the plan alone even if those calculations failed.
     /// Bulk sampler methods whose return type contains no [`crate::DelayedStep`]
     /// may skip it.
     fn info(&self, plan: &Self::Plan) -> Self::Info;

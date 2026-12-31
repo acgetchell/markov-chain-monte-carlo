@@ -15,6 +15,9 @@ use crate::{
     numerics::{overflow_roundoff, sum_with_roundoff},
 };
 
+#[cfg(feature = "serde")]
+mod step_serde;
+
 /// Combine the target difference and Hastings correction for validated log weights.
 ///
 /// A finite correction that opposes the target difference can expose rounding
@@ -153,6 +156,11 @@ fn check_committed_log_prob(scored: f64, committed: f64) -> Result<(), McmcError
 /// log-probability. A no-proposal self-loop may still carry family metadata.
 /// Use [`Self::outcome`] to distinguish these cases, including acceptance that
 /// leaves the target score unchanged.
+///
+/// With the `serde` feature, completed steps serialize by outcome. Log values
+/// use their exact IEEE-754 bits as `u64` fields, including infinite ratios
+/// and indeterminate ratios on rejection. Deserialization checks the outcome
+/// and log values. The proposal's `I` owns its own serialization and validation.
 ///
 /// # Examples
 ///
@@ -460,6 +468,9 @@ pub enum StepRejectionReason {
 /// Telemetry for a delayed-commit Metropolis-Hastings step.
 pub type DelayedStep<I> = Step<I>;
 
+/// Result of a delayed attempt that retains plan metadata even on error.
+pub type DelayedAttemptResult<I, E> = Result<DelayedStep<I>, DelayedStepFailure<E, I>>;
+
 /// Portable checkpoint data for a [`Chain`].
 ///
 /// A checkpoint stores the chain state and counters, but deliberately does not
@@ -626,6 +637,75 @@ impl<E: Error + 'static> Error for DelayedStepError<E> {
             | Self::ProposedLogProb(err)
             | Self::LogQRatio(err)
             | Self::Commit(err) => Some(err),
+        }
+    }
+}
+
+/// The original delayed-step error and any metadata from this attempt's plan.
+///
+/// Returned by [`Chain::step_delayed_with_error_info`] and its checked variant.
+/// A failure does not represent a completed step or increment either counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelayedStepFailure<E, I> {
+    error: DelayedStepError<E>,
+    info: Option<I>,
+}
+
+impl<E, I> DelayedStepFailure<E, I> {
+    /// The stage and cause of the failure.
+    pub const fn error(&self) -> &DelayedStepError<E> {
+        &self.error
+    }
+
+    /// Metadata for the concrete plan, or `None` if planning never succeeded.
+    pub const fn info(&self) -> Option<&I> {
+        self.info.as_ref()
+    }
+
+    /// Move both fields into a caller-owned error handler or trace.
+    pub fn into_parts(self) -> (DelayedStepError<E>, Option<I>) {
+        (self.error, self.info)
+    }
+}
+
+impl<E: fmt::Display, I> fmt::Display for DelayedStepFailure<E, I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<E: Error + 'static, I: fmt::Debug> Error for DelayedStepFailure<E, I> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Keep early metadata capture lazy so existing callers never invoke an extra
+/// proposal hook. After commit consumes the plan, reuse the captured value.
+trait DelayedFailure<E, I> {
+    fn before_plan(error: DelayedStepError<E>) -> Self;
+    fn with_plan(error: DelayedStepError<E>, info: impl FnOnce() -> I) -> Self;
+}
+
+impl<E, I> DelayedFailure<E, I> for DelayedStepError<E> {
+    fn before_plan(error: Self) -> Self {
+        error
+    }
+
+    fn with_plan(error: Self, _info: impl FnOnce() -> I) -> Self {
+        error
+    }
+}
+
+impl<E, I> DelayedFailure<E, I> for DelayedStepFailure<E, I> {
+    fn before_plan(error: DelayedStepError<E>) -> Self {
+        Self { error, info: None }
+    }
+
+    fn with_plan(error: DelayedStepError<E>, info: impl FnOnce() -> I) -> Self {
+        Self {
+            error,
+            info: Some(info()),
         }
     }
 }
@@ -1419,7 +1499,31 @@ impl<S> Chain<S> {
         proposal: &mut P,
         rng: &mut R,
     ) -> Result<DelayedStep<P::Info>, DelayedStepError<P::Error>> {
-        self.step_delayed_with_mode::<CaptureDelayedTelemetry, T, P, R>(target, proposal, rng)
+        self.step_delayed_with_mode::<CaptureDelayedTelemetry, T, P, R, _>(target, proposal, rng)
+    }
+
+    /// Like [`Self::step_delayed`], retaining plan metadata on failure.
+    ///
+    /// Calls [`DelayedProposal::info`] once per concrete plan, even if scoring
+    /// or ratio evaluation fails. Successful steps follow the usual path.
+    /// The proposal still owns rollback on commit failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original [`DelayedStepError`] with metadata for failures
+    /// after planning. Current-score and planning errors have no metadata.
+    pub fn step_delayed_with_error_info<T, P, R>(
+        &mut self,
+        target: &T,
+        proposal: &mut P,
+        rng: &mut R,
+    ) -> DelayedAttemptResult<P::Info, P::Error>
+    where
+        T: Target<S> + ?Sized,
+        P: DelayedProposal<S> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        self.step_delayed_with_mode::<CaptureDelayedTelemetry, T, P, R, _>(target, proposal, rng)
     }
 
     /// Return a delayed step's outcome without constructing proposal telemetry.
@@ -1433,7 +1537,29 @@ impl<S> Chain<S> {
         proposal: &mut P,
         rng: &mut R,
     ) -> Result<StepOutcome, DelayedStepError<P::Error>> {
-        self.step_delayed_with_mode::<DiscardDelayedTelemetry, T, P, R>(target, proposal, rng)
+        self.step_delayed_with_mode::<DiscardDelayedTelemetry, T, P, R, _>(target, proposal, rng)
+    }
+
+    /// Evaluate a concrete plan before drawing or capturing telemetry.
+    #[inline]
+    fn score_delayed_plan<T: Target<S> + ?Sized, P: DelayedProposal<S> + ?Sized>(
+        &self,
+        target: &T,
+        proposal: &P,
+        plan: &P::Plan,
+    ) -> Result<(f64, f64), DelayedStepError<P::Error>> {
+        let proposed = proposal
+            .proposed_log_prob(&self.state, plan, target)
+            .map_err(DelayedStepError::ProposedLogProb)?;
+        check_proposed_log_prob(proposed)?;
+        let log_q = proposal
+            .log_q_ratio(&self.state, plan)
+            .map_err(DelayedStepError::LogQRatio)?;
+        check_log_q_ratio(log_q)?;
+        Ok((
+            proposed,
+            log_acceptance_ratio(self.log_prob, proposed, log_q),
+        ))
     }
 
     /// Execute one delayed transition with a statically selected telemetry policy.
@@ -1443,18 +1569,19 @@ impl<S> Chain<S> {
         T: Target<S> + ?Sized,
         P: DelayedProposal<S> + ?Sized,
         R: Rng + ?Sized,
+        F: DelayedFailure<P::Error, M::Captured>,
     >(
         &mut self,
         target: &T,
         proposal: &mut P,
         rng: &mut R,
-    ) -> Result<M::Output, DelayedStepError<P::Error>> {
+    ) -> Result<M::Output, F> {
         self.refresh_current_log_prob(target)
-            .map_err(DelayedStepError::Mcmc)?;
+            .map_err(|e| F::before_plan(DelayedStepError::Mcmc(e)))?;
         let log_prob_before = self.log_prob;
         let Some(plan) = proposal
             .propose_plan(&self.state, rng)
-            .map_err(DelayedStepError::Plan)?
+            .map_err(|e| F::before_plan(DelayedStepError::Plan(e)))?
         else {
             let output = M::no_proposal(proposal, log_prob_before);
             self.rejected = self.rejected.saturating_add(1);
@@ -1463,24 +1590,16 @@ impl<S> Chain<S> {
             return Ok(output);
         };
 
-        let log_prob_new = proposal
-            .proposed_log_prob(&self.state, &plan, target)
-            .map_err(DelayedStepError::ProposedLogProb)?;
-        check_proposed_log_prob(log_prob_new).map_err(DelayedStepError::Mcmc)?;
-
-        let log_q = proposal
-            .log_q_ratio(&self.state, &plan)
-            .map_err(DelayedStepError::LogQRatio)?;
-        check_log_q_ratio(log_q).map_err(DelayedStepError::Mcmc)?;
-
-        let log_alpha = log_acceptance_ratio(log_prob_before, log_prob_new, log_q);
+        let (log_prob_new, log_alpha) = self
+            .score_delayed_plan(target, proposal, &plan)
+            .map_err(|error| F::with_plan(error, || M::capture(proposal, &plan)))?;
         let accept = accept_log_alpha(log_alpha, rng);
         let captured = M::capture(proposal, &plan);
 
         if accept {
-            proposal
-                .commit(&mut self.state, plan, rng)
-                .map_err(DelayedStepError::Commit)?;
+            if let Err(error) = proposal.commit(&mut self.state, plan, rng) {
+                return Err(F::with_plan(DelayedStepError::Commit(error), || captured));
+            }
             self.log_prob = log_prob_new;
             self.accepted = self.accepted.saturating_add(1);
             #[cfg(feature = "tracing")]
@@ -1605,12 +1724,50 @@ impl<S> Chain<S> {
         P: DelayedProposal<S> + ?Sized,
         R: Rng + ?Sized,
     {
+        self.step_delayed_checked_inner(target, proposal, rng)
+    }
+
+    /// Like [`Self::step_delayed_checked`], with the metadata behavior of
+    /// [`Self::step_delayed_with_error_info`]. The same snapshot requirements apply.
+    ///
+    /// # Errors
+    ///
+    /// Returns the original error and any concrete plan metadata, including
+    /// for failures that restore the snapshot after checking the committed state.
+    pub fn step_delayed_checked_with_error_info<T, P, R>(
+        &mut self,
+        target: &T,
+        proposal: &mut P,
+        rng: &mut R,
+    ) -> DelayedAttemptResult<P::Info, P::Error>
+    where
+        S: Clone,
+        T: Target<S> + ?Sized,
+        P: DelayedProposal<S> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        self.step_delayed_checked_inner(target, proposal, rng)
+    }
+
+    fn step_delayed_checked_inner<T, P, R, F>(
+        &mut self,
+        target: &T,
+        proposal: &mut P,
+        rng: &mut R,
+    ) -> Result<DelayedStep<P::Info>, F>
+    where
+        S: Clone,
+        T: Target<S> + ?Sized,
+        P: DelayedProposal<S> + ?Sized,
+        R: Rng + ?Sized,
+        F: DelayedFailure<P::Error, P::Info>,
+    {
         self.refresh_current_log_prob(target)
-            .map_err(DelayedStepError::Mcmc)?;
+            .map_err(|e| F::before_plan(DelayedStepError::Mcmc(e)))?;
         let log_prob_before = self.log_prob;
         let Some(plan) = proposal
             .propose_plan(&self.state, rng)
-            .map_err(DelayedStepError::Plan)?
+            .map_err(|e| F::before_plan(DelayedStepError::Plan(e)))?
         else {
             let info = proposal.no_plan_info();
             self.rejected = self.rejected.saturating_add(1);
@@ -1619,30 +1776,26 @@ impl<S> Chain<S> {
             return Ok(Step::no_proposal(info, log_prob_before));
         };
 
-        let log_prob_new = proposal
-            .proposed_log_prob(&self.state, &plan, target)
-            .map_err(DelayedStepError::ProposedLogProb)?;
-        check_proposed_log_prob(log_prob_new).map_err(DelayedStepError::Mcmc)?;
-
-        let log_q = proposal
-            .log_q_ratio(&self.state, &plan)
-            .map_err(DelayedStepError::LogQRatio)?;
-        check_log_q_ratio(log_q).map_err(DelayedStepError::Mcmc)?;
-
-        let log_alpha = log_acceptance_ratio(log_prob_before, log_prob_new, log_q);
+        let (log_prob_new, log_alpha) = self
+            .score_delayed_plan(target, proposal, &plan)
+            .map_err(|error| F::with_plan(error, || proposal.info(&plan)))?;
         let accept = accept_log_alpha(log_alpha, rng);
         let info = proposal.info(&plan);
 
         if accept {
             let state_before_commit = self.state.clone();
             let mut rollback = StateSnapshotRollback::new(&mut self.state, state_before_commit);
-            proposal
-                .commit(rollback.state_mut(), plan, rng)
-                .map_err(DelayedStepError::Commit)?;
+            if let Err(error) = proposal.commit(rollback.state_mut(), plan, rng) {
+                // Restore before the ordinary error path drops captured metadata.
+                drop(rollback);
+                return Err(F::with_plan(DelayedStepError::Commit(error), || info));
+            }
 
             let committed_log_prob = target.log_prob(rollback.state());
-            check_committed_log_prob(log_prob_new, committed_log_prob)
-                .map_err(DelayedStepError::Mcmc)?;
+            if let Err(error) = check_committed_log_prob(log_prob_new, committed_log_prob) {
+                drop(rollback);
+                return Err(F::with_plan(DelayedStepError::Mcmc(error), || info));
+            }
             let retired_snapshot = rollback.commit();
 
             self.log_prob = committed_log_prob;
@@ -4145,6 +4298,33 @@ mod tests {
                 Some(source.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn delayed_failure_preserves_the_typed_error_chain() {
+        let mut chain = Chain::new(MutScalar(1.0), &Normal).unwrap();
+        let mut proposal = FixedDelayedProposal {
+            commit_error: Some(DelayedFixtureError::Commit),
+            ..FixedDelayedProposal::new(0.0)
+        };
+        let failure = chain
+            .step_delayed_with_error_info(&Normal, &mut proposal, &mut StdRng::seed_from_u64(42))
+            .unwrap_err();
+        assert_eq!(failure.info(), Some(&0.0));
+        let original = DelayedStepError::Commit(DelayedFixtureError::Commit);
+        assert_eq!(failure.to_string(), original.to_string());
+        let source = failure.source().unwrap();
+        assert_eq!(
+            source.downcast_ref::<DelayedStepError<DelayedFixtureError>>(),
+            Some(&original)
+        );
+        assert_eq!(
+            source
+                .source()
+                .unwrap()
+                .downcast_ref::<DelayedFixtureError>(),
+            Some(&DelayedFixtureError::Commit)
+        );
     }
 
     #[test]

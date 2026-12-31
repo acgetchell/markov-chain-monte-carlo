@@ -8,9 +8,9 @@ use rand::Rng;
 use serde::{Serialize, Serializer};
 
 use crate::{
-    Chain, ChainCheckpoint, DelayedProposal, DelayedStep, DelayedStepError, McmcError, Observable,
-    ObservedStepError, ObservedStreamError, Proposal, ProposalMut, SampleBuffer, Step, StepOutcome,
-    Target, TryAccumulator, TryObservable,
+    Chain, ChainCheckpoint, DelayedAttemptResult, DelayedProposal, DelayedStep, DelayedStepError,
+    McmcError, Observable, ObservedStepError, ObservedStreamError, Proposal, ProposalMut,
+    SampleBuffer, Step, StepOutcome, Target, TryAccumulator, TryObservable,
 };
 
 /// Delayed-step telemetry paired with a measurement from the resulting state.
@@ -2431,6 +2431,16 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
             .step_delayed(self.target, &mut self.proposal, self.rng)
     }
 
+    /// Run [`Chain::step_delayed_with_error_info`] with the bundled components.
+    ///
+    /// # Errors
+    ///
+    /// Retains the original failure and metadata if a concrete plan was available.
+    pub fn step_delayed_with_error_info(&mut self) -> DelayedAttemptResult<P::Info, P::Error> {
+        self.chain
+            .step_delayed_with_error_info(self.target, &mut self.proposal, self.rng)
+    }
+
     fn step_delayed_without_telemetry(&mut self) -> Result<(), DelayedStepError<P::Error>> {
         self.step_delayed_outcome().map(|_| ())
     }
@@ -2526,6 +2536,22 @@ impl<S, T: Target<S> + ?Sized, P: DelayedProposal<S>, R: Rng + ?Sized> Sampler<'
     {
         self.chain
             .step_delayed_checked(self.target, &mut self.proposal, self.rng)
+    }
+
+    /// Run [`Chain::step_delayed_checked_with_error_info`] with the bundled components.
+    ///
+    /// # Errors
+    ///
+    /// Retains any plan metadata alongside the original error, including
+    /// errors from checking the committed state.
+    pub fn step_delayed_checked_with_error_info(
+        &mut self,
+    ) -> DelayedAttemptResult<P::Info, P::Error>
+    where
+        S: Clone,
+    {
+        self.chain
+            .step_delayed_checked_with_error_info(self.target, &mut self.proposal, self.rng)
     }
 
     /// Run `steps` delayed-commit Metropolis-Hastings steps.

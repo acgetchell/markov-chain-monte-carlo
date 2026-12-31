@@ -264,6 +264,14 @@
 //! proposal, and RNG handles; reconstruct those caller-owned components for a
 //! portable resume.
 //!
+//! Store completed [`Step<I>`] records separately when retaining a history.
+//! The outcome determines the fields. Only an accepted step carries a new
+//! score. Both concrete outcomes require metadata, and a no-proposal step
+//! distinguishes absent metadata from a present unit value. Use a decoder
+//! that preserves `u64` integers for the exact log and weight bits.
+//! A [`DiscreteProposalRatio`] in the metadata restores both checked endpoints.
+//! Custom fields in `I` use their own serde implementations.
+//!
 //! ```
 //! # #[derive(Debug)]
 //! # enum ExampleError {
@@ -376,7 +384,12 @@
 //! [`Step::rejection_reason`] when you only need rejected-step categories.
 //! Implement
 //! [`DelayedProposal::no_plan_info`] when a no-plan self-loop should still
-//! report proposal-family metadata.
+//! report proposal-family metadata. To retain the concrete plan's metadata
+//! when scoring, validation or commit fails, use
+//! [`Sampler::step_delayed_with_error_info`] or
+//! [`Sampler::step_delayed_checked_with_error_info`]. Match the original
+//! error through [`DelayedStepFailure::error`] or move both fields out with
+//! [`DelayedStepFailure::into_parts`]. Errors before a plan exists carry no metadata.
 //!
 //! Use [`DiscreteProposalRatio`] when a delayed combinatorial proposal chooses
 //! a move family and then samples uniformly among that family's valid concrete
@@ -435,7 +448,18 @@
 //!     }
 //! }
 //!
-//! fn main() -> Result<(), DelayedStepError<Infallible>> {
+//! # #[derive(Debug)]
+//! # enum ExampleError {
+//! #     Step(DelayedStepError<Infallible>),
+//! #     Json(serde_json::Error),
+//! # }
+//! # impl From<DelayedStepError<Infallible>> for ExampleError {
+//! #     fn from(err: DelayedStepError<Infallible>) -> Self { Self::Step(err) }
+//! # }
+//! # impl From<serde_json::Error> for ExampleError {
+//! #     fn from(err: serde_json::Error) -> Self { Self::Json(err) }
+//! # }
+//! # fn main() -> Result<(), ExampleError> {
 //!     let target = TargetLine;
 //!     let mut proposal = ReflectAcrossMinusHalf;
 //!     let mut rng = StdRng::seed_from_u64(42);
@@ -444,8 +468,24 @@
 //!     let step = chain.step_delayed(&target, &mut proposal, &mut rng)?;
 //!     assert_eq!(step.outcome(), StepOutcome::Accepted);
 //!     assert_eq!(*chain.state(), 0);
-//!     Ok(())
-//! }
+//!
+//!     // Keep attempt reporting outside the transition itself.
+//!     match chain.step_delayed_with_error_info(&target, &mut proposal, &mut rng) {
+//!         Ok(completed) => {
+//!             # #[cfg(feature = "serde")] {
+//!             let json = serde_json::to_vec(&completed)?;
+//!             let restored: DelayedStep<i32> = serde_json::from_slice(&json)?;
+//!             assert_eq!(completed, restored);
+//!             # }
+//!         }
+//!         Err(failure) => {
+//!             let (error, plan_info) = failure.into_parts();
+//!             eprintln!("delayed step failed with plan {plan_info:?}");
+//!             return Err(error.into());
+//!         }
+//!     }
+//! #     Ok(())
+//! # }
 //! ```
 //!
 //! # Ergonomic sampling with [`Sampler`]
@@ -623,7 +663,8 @@ pub use autocorrelation::{
 #[cfg(feature = "benchmarks")]
 pub use benchmarks::BenchmarkTarget;
 pub use chain::{
-    Chain, ChainCheckpoint, DelayedStep, DelayedStepError, Step, StepOutcome, StepRejectionReason,
+    Chain, ChainCheckpoint, DelayedAttemptResult, DelayedStep, DelayedStepError,
+    DelayedStepFailure, Step, StepOutcome, StepRejectionReason,
 };
 pub use continuous_testing::{
     ProposalBinsError, ProposalBinsReport, ProposalDensityError, ProposalDensityReport,
@@ -771,8 +812,9 @@ pub mod prelude {
     /// errors, without importing the by-value or in-place proposal traits.
     pub mod delayed {
         pub use crate::{
-            AdditiveTarget, Chain, ChainCheckpoint, DelayedCommitLogProbMismatch, DelayedProposal,
-            DelayedStep, DelayedStepError, DiscreteProposalEndpoint, DiscreteProposalRatio,
+            AdditiveTarget, Chain, ChainCheckpoint, DelayedAttemptResult,
+            DelayedCommitLogProbMismatch, DelayedProposal, DelayedStep, DelayedStepError,
+            DelayedStepFailure, DiscreteProposalEndpoint, DiscreteProposalRatio,
             DiscreteProposalRatioError, InvalidThinningInterval, McmcError, Observable,
             ObservedDelayedIntoRunResult, ObservedDelayedStep, ObservedDelayedStepResult,
             ObservedStepError, ObservedStreamError, SampleBuffer, Sampler, StepOutcome,
