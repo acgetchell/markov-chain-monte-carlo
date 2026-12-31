@@ -1,10 +1,24 @@
 # Shared maintenance adoption
 
-MCMC pins the published `research-repo-tools==0.3.7` registry distribution.
+MCMC pins the published `research-repo-tools==0.3.8` registry distribution.
 The dev, tooling and notebook groups use the same exact version. `uv.lock`
 records PyPI wheel/sdist hashes. No sibling checkout, editable package, local wheel,
 or private import is needed. This completes the initial local extraction planned in #166
 after #164; hosted CI and the first live release-asset pair remain separate evidence.
+
+## v0.3.8 adoption
+
+RRT now updates both Cargo minimums to Rust 1.101.0 and enables path trimming in the root development and release profiles.
+The [adoption plan](DEVELOPING.md#adopt-a-shared-tooling-release) covers the CI signer and reusable Dependabot workflow.
+Python stays at 3.15 with pytest 9.2.0, Ruff 0.17.8, ty 1.5.0 and the shared Semgrep override for wcmatch 13.0.2.
+
+RRT checks the complete Criterion package record and resolves the original v0.5.3 policy from the indexed run ID.
+This retires the active Python lockfile probe, the Just pointer checksum and the second report configuration.
+Shared Semgrep rules and fixtures enforce external action pins and version comments. Gitleaks uses RRT's evidence verification for Criterion
+outlier fences. [Managed cleanup](DEVELOPING.md#clean-managed-tools) uses the shared command, with Cargo cleanup available as `just clean-build`.
+
+Benchmark retrieval allows 330 minutes for RRT's shared read deadline and job overhead. Draft confirmation retains its 270-minute budget.
+The [protected publisher](crates-io-publishing.md#gate-and-recovery-contract) mounts the verified Rust toolchain read-only for both container runs.
 
 ## v0.3.7 adoption
 

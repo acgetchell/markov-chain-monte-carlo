@@ -37,6 +37,7 @@ and bulk ESS does not directly measure precision of a raw mean.
 
 | Question | API | Interpretation |
 | --- | --- | --- |
+| How can I report R-hat, ESS, and MCSE together? | `MultiChainDiagnostics::new(&chains)?` | Shared ranks and ESS estimates for one observable |
 | Do original chains explore similar regions? | `PooledRanks::from_chains(&chains)?.chain(index)` | Pooled average ranks in original draw order |
 | How correlated are draws at each lag? | `Autocorrelation::estimate(samples, max_lag)?.values()` | ACF from lag zero through the inclusive maximum lag |
 | How much information does one chain provide about a mean? | `acf.integrated_time()?.effective_sample_size()` | Single-chain mean ESS, `N / tau` |
@@ -155,12 +156,14 @@ for _ in 0..SAMPLES {
 ```
 
 After combining the four traces with `Trace::extend`, select each observable separately while preserving chain boundaries.
-The following analysis function shows the public API calls used by the example's `precision_diagnostics` function;
-the complete program also reports pooled means and exports results and unavailable reasons to JSON.
+The example's `precision_diagnostics` function creates one `MultiChainDiagnostics` per observable.
+Construction validates the chains and estimates both rank-based R-hat components and mean, bulk, and tail ESS.
+Bulk ESS uses the same normal scores as rank-normalized R-hat. Mean MCSE reuses mean ESS.
+For a single metric, use its standalone estimator to avoid computing the others.
 
 ```rust
 use markov_chain_monte_carlo::{
-    ChainId, CombinedRhat, EssEstimate, EssEstimator, MeanMcse, TailEss, Trace, TraceError,
+    ChainId, EssEstimate, MultiChainDiagnostics, Trace, TraceError,
 };
 
 fn ising_precision(trace: &Trace, chain_ids: &[ChainId]) -> Result<(), TraceError> {
@@ -171,33 +174,35 @@ fn ising_precision(trace: &Trace, chain_ids: &[ChainId]) -> Result<(), TraceErro
             .collect::<Result<_, _>>()?;
         let chains: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
 
-        match MeanMcse::estimate(&chains) {
+        let report = match MultiChainDiagnostics::new(&chains) {
+            Ok(report) => report,
+            Err(error) => {
+                println!("{name}: invalid diagnostic input: {error}");
+                continue;
+            }
+        };
+        match report.mean_mcse() {
             Ok(error) => println!(
                 "{name}: mean MCSE={}, mean ESS={}",
                 error.value(), error.effective_sample_size().value()
             ),
             Err(error) => println!("{name}: mean precision unavailable: {error}"),
         }
-        println!("{name}: bulk ESS={:?}",
-            EssEstimate::estimate(&chains, EssEstimator::Bulk).map(EssEstimate::value));
-        match TailEss::estimate(&chains) {
-            Ok(tail) => println!(
-                "{name}: tail ESS={:?}, lower={:?}, upper={:?}",
-                tail.value(),
-                tail.lower().map(EssEstimate::value),
-                tail.upper().map(EssEstimate::value)
-            ),
-            Err(error) => println!("{name}: tail ESS unavailable: {error}"),
-        }
-        match CombinedRhat::estimate(&chains) {
-            Ok(rhat) => println!(
-                "{name}: combined R-hat={:?}, rank={:?}, folded={:?}",
-                rhat.value(),
-                rhat.rank_normalized().map(|part| part.value()),
-                rhat.folded().map(|part| part.value())
-            ),
-            Err(error) => println!("{name}: R-hat unavailable: {error}"),
-        }
+        println!("{name}: bulk ESS={:?}", report.bulk_ess().map(EssEstimate::value));
+        let tail = report.tail_ess();
+        println!(
+            "{name}: tail ESS={:?}, lower={:?}, upper={:?}",
+            tail.value(),
+            tail.lower().map(EssEstimate::value),
+            tail.upper().map(EssEstimate::value)
+        );
+        let rhat = report.combined_rhat();
+        println!(
+            "{name}: combined R-hat={:?}, rank={:?}, folded={:?}",
+            rhat.value(),
+            rhat.rank_normalized().map(|part| part.value()),
+            rhat.folded().map(|part| part.value())
+        );
     }
     Ok(())
 }
@@ -207,8 +212,12 @@ Call it with the combined production trace and IDs `[ChainId::new(0), ChainId::n
 Energy mean MCSE has energy units; magnetization mean MCSE has magnetization-per-spin units.
 Bulk/tail ESS measure effective draw counts, and R-hat is dimensionless.
 For these even-length inputs, split diagnostics use eight halves of 10,000 draws and retain all 80,000 observations.
-Both Ising observables are discrete, so this walkthrough emphasizes means rather than quantile MCSE;
-tied quantile bounds and tail/folded degeneracy still require explicit unavailable results.
+For odd lengths, `report.pooled_ranks()`, the folding median, quantile cutoffs, and MCSE bounds still use all original draws.
+Each split omits its chain's middle draw before ranking the retained values.
+
+For the JSON report, call `report.quantile(p)` once per probability. A successful result gives both `q.ess()` and `q.mcse()`.
+The 0.05 and 0.95 estimates reuse the corresponding tail components. Both Ising observables are discrete, so tied bounds may make
+`q.mcse()` unavailable even when the indicator ESS is valid.
 
 Inspect `target/ising_1d_trace.csv` for baseline observations and `target/ising_1d_cold_trace.csv` for the colder run.
 Both retain step outcomes and ordered energy/magnetization measurements.

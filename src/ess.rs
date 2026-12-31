@@ -9,9 +9,13 @@ use std::{error::Error, fmt, time::Duration};
 use statrs::function::beta::beta_reg;
 
 use crate::{
-    SplitRhatError,
+    CombinedRhat, PooledRanks, SplitRhat, SplitRhatError,
     convergence::{RankedRhatInput, SplitRhatInput},
-    numerics::{CompensatedSum, compensated_sum, count_as_f64, sum_with_roundoff},
+    numerics::{
+        CompensatedSum, LAG_BATCH, compensated_sum, count_as_f64, lag_covariances,
+        sum_with_roundoff,
+    },
+    ranks::adjacent_order_statistics,
 };
 
 /// Invalid input or an unavailable multi-chain ESS/MCSE estimate.
@@ -189,11 +193,12 @@ impl AcceptedEstimator {
 /// `ArviZ`'s raw ESS span-below-`1e-15` shortcut, changes of units preserve
 /// computable variation here. Extreme-range results can intentionally differ.
 ///
-/// Autocovariances are computed on demand through the reference stopping rule.
+/// Autocovariances are computed in small batches on demand. Only pairs
+/// inspected by the reference stopping rule enter the estimate.
 /// The lag calculation takes `O(S * K)` time for `K` inspected lags, up to
 /// `floor(N/2)`. Bulk ESS first sorts the `S` retained draws in `O(S log S)`
-/// time. Quantile ESS sorts all `M * N` original draws in `O(MN log(MN))`
-/// time. Auxiliary storage is linear in the draw count. The retained pool
+/// time. Quantile ESS selects its cutoff from all `M * N` original draws in
+/// linear time. Auxiliary storage is linear in the draw count. The retained pool
 /// is bounded by `2^50` and the platform's rank workspace capacity.
 /// Estimates require sufficiently long, stationary, reversible traces and
 /// summable correlations. A finite output does not prove convergence, adequate
@@ -341,10 +346,10 @@ impl TailEss {
     pub fn estimate(chains: &[&[f64]]) -> Result<Self, MonteCarloError> {
         let input = SplitRhatInput::parse(chains)?.ranked()?;
         let (lower_cutoff, upper_cutoff) = {
-            let sorted = sorted_original(&input);
+            let mut draws = input.original_draws();
             (
-                quantile(&sorted, QuantileProbability::LOWER_TAIL),
-                quantile(&sorted, QuantileProbability::UPPER_TAIL),
+                quantile(&mut draws, QuantileProbability::LOWER_TAIL),
+                quantile(&mut draws, QuantileProbability::UPPER_TAIL),
             )
         };
         Ok(Self {
@@ -480,10 +485,11 @@ impl MeanMcse {
     pub fn estimate(chains: &[&[f64]]) -> Result<Self, MonteCarloError> {
         let input = SplitRhatInput::parse(chains)?.ranked()?;
         let ess = estimate_input(&input, AcceptedEstimator::Mean)?;
-        let mut normalized: Vec<_> = chains
-            .iter()
-            .flat_map(|chain| chain.iter().copied())
-            .collect();
+        Self::from_ess(&input, ess)
+    }
+
+    fn from_ess(input: &RankedRhatInput<'_>, ess: EssEstimate) -> Result<Self, MonteCarloError> {
+        let mut normalized = input.original_draws();
         let scaled = ScaledSamples::new(&normalized)?;
         let anchor = normalized[0];
         for value in &mut normalized {
@@ -560,16 +566,30 @@ impl QuantileMcse {
     pub fn estimate(chains: &[&[f64]], probability: f64) -> Result<Self, MonteCarloError> {
         let probability = QuantileProbability::parse(probability)?;
         let input = SplitRhatInput::parse(chains)?.ranked()?;
-        let sorted = sorted_original(&input);
-        let cutoff = quantile(&sorted, probability);
+        let mut draws = input.original_draws();
+        let cutoff = quantile(&mut draws, probability);
         let ess = estimate_quantile(&input, probability, cutoff)?;
+        Self::from_ess(probability, cutoff, ess, draws.len(), |i| {
+            *draws.select_nth_unstable_by(i, f64::total_cmp).1
+        })
+    }
+
+    fn from_ess(
+        probability: QuantileProbability,
+        cutoff: f64,
+        ess: EssEstimate,
+        count: usize,
+        mut order_statistic: impl FnMut(usize) -> f64,
+    ) -> Result<Self, MonteCarloError> {
         let a = ess.value.mul_add(probability.0, 1.0);
         let b = ess.value.mul_add(1.0 - probability.0, 1.0);
         let lower_probability = beta_quantile(a, b, 0.158_655_3)?;
         let upper_probability = beta_quantile(a, b, 0.841_344_7)?;
-        let size = count_as_f64(sorted.len());
-        let lower = sorted[order_index((lower_probability * size).floor().max(1.0) - 1.0)];
-        let upper = sorted[order_index((upper_probability * size).ceil().min(size) - 1.0)];
+        let size = count_as_f64(count);
+        let i = order_index((lower_probability * size).floor().max(1.0) - 1.0);
+        let j = order_index((upper_probability * size).ceil().min(size) - 1.0);
+        let lower = order_statistic(i);
+        let upper = order_statistic(j);
         if lower >= upper {
             return Err(MonteCarloError::CollapsedQuantileInterval);
         }
@@ -611,6 +631,173 @@ impl QuantileMcse {
     pub const fn effective_sample_size(&self) -> &EssEstimate {
         &self.ess
     }
+}
+
+/// Shared multi-chain diagnostics for one observable and one set of draws.
+///
+/// Use this when reporting several diagnostics together. Construction validates
+/// the borrowed chains once and keeps an indexed ordering of all original draws.
+/// Rank-normalized R-hat and bulk ESS share scores after splitting. Plot ranks,
+/// the folding median, quantile cutoffs and MCSE bounds use the original pool,
+/// including any middle draw omitted from an odd-length chain.
+///
+/// Construction computes both rank-based R-hat components and the mean, bulk
+/// and tail ESS results. Individual failures are independent. Classical R-hat,
+/// plot ranks, mean MCSE and requested quantiles are computed on demand. For
+/// one metric the standalone estimator avoids computing unrelated results.
+///
+/// The report borrows the draws and retains linear additional storage.
+/// Each returned estimate is owned. See [`EssEstimate`] and [`CombinedRhat`]
+/// for assumptions about comparable post-warmup chains and interpretation.
+///
+/// # Examples
+///
+/// ```
+/// use markov_chain_monte_carlo::MultiChainDiagnostics;
+/// let a = [0., 1., 3., 2., 1., 0., 2., 3.];
+/// let b = [2., 0., 1., 3., 0., 2., 3., 1.];
+/// let chains: [&[f64]; 2] = [&a, &b];
+/// let report = MultiChainDiagnostics::new(&chains)?;
+/// let median = report.quantile(0.5)?;
+/// assert_eq!(median.mcse()?.quantile(), 1.5);
+/// assert_eq!(report.mean_ess()?, *report.mean_mcse()?.effective_sample_size());
+/// assert!(report.bulk_ess()?.value() > 0.0);
+/// # Ok::<(), markov_chain_monte_carlo::MonteCarloError>(())
+/// ```
+#[derive(Debug)]
+#[must_use]
+pub struct MultiChainDiagnostics<'a> {
+    input: RankedRhatInput<'a>,
+    sorted: Vec<(usize, f64)>,
+    combined: CombinedRhat,
+    bulk: Result<EssEstimate, MonteCarloError>,
+    mean: Result<EssEstimate, MonteCarloError>,
+    tail: TailEss,
+}
+
+impl<'a> MultiChainDiagnostics<'a> {
+    /// Estimate the rank components, mean ESS, bulk ESS and both tail components together.
+    ///
+    /// # Errors
+    /// Applies the input checks of [`CombinedRhat::estimate`]. The indexed
+    /// rank limit also applies to the full original pool for plot ranks.
+    pub fn new(chains: &'a [&'a [f64]]) -> Result<Self, SplitRhatError> {
+        let input = SplitRhatInput::parse(chains)?.ranked()?;
+        let sorted = input.ordered_originals()?;
+        let (combined, mut scores) = CombinedRhat::with_scores(&input, &sorted);
+        let bulk = estimate_values(&mut scores, &input, AcceptedEstimator::Bulk);
+        drop(scores);
+        let mean = estimate_input(&input, AcceptedEstimator::Mean);
+        let indicator = |p| estimate_quantile(&input, p, sorted_quantile(&sorted, p));
+        let tail = TailEss {
+            lower: indicator(QuantileProbability::LOWER_TAIL),
+            upper: indicator(QuantileProbability::UPPER_TAIL),
+            counts: SampleCounts::from_input(&input),
+        };
+        Ok(Self {
+            input,
+            sorted,
+            combined,
+            bulk,
+            mean,
+            tail,
+        })
+    }
+
+    /// Build plot ranks for all original draws, including any odd middle draws.
+    pub fn pooled_ranks(&self) -> PooledRanks {
+        PooledRanks::from_ordered(self.input.chains(), &self.sorted)
+    }
+
+    /// Return both rank-based components, including their individual failures.
+    pub const fn combined_rhat(&self) -> CombinedRhat {
+        self.combined
+    }
+
+    /// Estimate classical split R-hat on the raw values.
+    ///
+    /// # Errors
+    /// Preserves the component errors of [`SplitRhat::estimate`].
+    pub fn split_rhat(&self) -> Result<SplitRhat, SplitRhatError> {
+        self.input.classical()
+    }
+
+    /// Return the raw-scale ESS.
+    ///
+    /// # Errors
+    /// Preserves the errors of [`EssEstimate::estimate`] for [`EssEstimator::Mean`].
+    pub const fn mean_ess(&self) -> Result<EssEstimate, MonteCarloError> {
+        self.mean
+    }
+
+    /// Return the ESS computed from the same normal scores as rank-normalized R-hat.
+    ///
+    /// # Errors
+    /// Preserves the errors of [`EssEstimate::estimate`] for [`EssEstimator::Bulk`].
+    pub const fn bulk_ess(&self) -> Result<EssEstimate, MonteCarloError> {
+        self.bulk
+    }
+
+    /// Return the lower and upper indicator ESS components.
+    pub const fn tail_ess(&self) -> TailEss {
+        self.tail
+    }
+
+    /// Estimate the mean MCSE using the stored mean ESS and all original draws.
+    ///
+    /// # Errors
+    /// Preserves the errors of [`MeanMcse::estimate`].
+    pub fn mean_mcse(&self) -> Result<MeanMcse, MonteCarloError> {
+        MeanMcse::from_ess(&self.input, self.mean?)
+    }
+
+    /// Estimate quantile ESS and its MCSE, reusing either tail ESS when applicable.
+    ///
+    /// # Errors
+    /// Returns the error from quantile ESS for invalid probabilities or unavailable
+    /// indicators. A failure specific to MCSE remains in [`QuantileDiagnostics::mcse`].
+    pub fn quantile(&self, probability: f64) -> Result<QuantileDiagnostics, MonteCarloError> {
+        let p = QuantileProbability::parse(probability)?;
+        let cutoff = sorted_quantile(&self.sorted, p);
+        let ess = if p == QuantileProbability::LOWER_TAIL {
+            self.tail.lower()
+        } else if p == QuantileProbability::UPPER_TAIL {
+            self.tail.upper()
+        } else {
+            estimate_quantile(&self.input, p, cutoff)
+        }?;
+        let mcse = QuantileMcse::from_ess(p, cutoff, ess, self.sorted.len(), |i| self.sorted[i].1);
+        Ok(QuantileDiagnostics { ess, mcse })
+    }
+}
+
+/// Quantile indicator ESS and its independently available MCSE.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[must_use]
+pub struct QuantileDiagnostics {
+    ess: EssEstimate,
+    mcse: Result<QuantileMcse, MonteCarloError>,
+}
+
+impl QuantileDiagnostics {
+    /// Return the indicator ESS even if the uncertainty interval collapsed.
+    pub const fn ess(self) -> EssEstimate {
+        self.ess
+    }
+
+    /// Return uncertainty in the original units.
+    ///
+    /// # Errors
+    /// Preserves interval and numerical errors from [`QuantileMcse::estimate`].
+    pub const fn mcse(self) -> Result<QuantileMcse, MonteCarloError> {
+        self.mcse
+    }
+}
+
+fn sorted_quantile(draws: &[(usize, f64)], p: QuantileProbability) -> f64 {
+    quantile_from_order(draws.len(), p, |i| {
+        (draws[i].1, draws[(i + 1).min(draws.len() - 1)].1)
+    })
 }
 
 /// Timing request rejected before calculating an ESS rate.
@@ -783,7 +970,7 @@ fn estimate_input(
         }
         AcceptedEstimator::Bulk => estimate_values(&mut input.normal_scores(), input, estimator),
         AcceptedEstimator::Quantile(p) => {
-            let cutoff = quantile(&sorted_original(input), p);
+            let cutoff = quantile(&mut input.original_draws(), p);
             estimate_quantile(input, p, cutoff)
         }
     }
@@ -832,10 +1019,9 @@ impl ScaledSamples {
                 x - origin
             }
         };
-        let scale = values
-            .iter()
-            .map(|&x| difference(x).abs())
-            .fold(0.0_f64, f64::max);
+        // The anchored difference is monotone, including the overflow-safe
+        // halved form, so an endpoint realizes the greatest absolute value.
+        let scale = difference(low).abs().max(difference(high).abs());
         if scale == 0.0 {
             return Err(MonteCarloError::ConstantSamples);
         }
@@ -854,6 +1040,53 @@ impl ScaledSamples {
     }
 }
 
+/// Add biased covariances for one split chain, retaining the per-chain
+/// division before the compensated sum across halves. Return the first
+/// covariance so the initial batch also supplies the variance check.
+fn add_covariances(
+    totals: &mut [CompensatedSum; LAG_BATCH],
+    half: &[f64],
+    first_lag: usize,
+) -> f64 {
+    let n = count_as_f64(half.len());
+    let values = lag_covariances::<LAG_BATCH>(half, first_lag).map(|s| s / n);
+    for (total, value) in totals.iter_mut().zip(values) {
+        total.add(value);
+    }
+    values[0]
+}
+
+/// Apply the split-chain initial positive and monotone sequence rules.
+fn split_time(n: usize, mut rho: impl FnMut(usize) -> f64) -> f64 {
+    // A pair only enters the monotone sequence once we know there is a
+    // successor. Test the raw pair for truncation before limiting its sum.
+    let mut sum = CompensatedSum::default();
+    let mut previous = f64::INFINITY;
+    let mut even = 1.0;
+    let mut odd = rho(1);
+    let mut t = 1;
+    while t < n.saturating_sub(3) && even + odd > 0.0 {
+        if even + odd > previous {
+            even = previous * 0.5;
+            odd = even;
+        }
+        previous = even + odd;
+        sum.add(even);
+        sum.add(odd);
+        even = rho(t + 1);
+        odd = rho(t + 2);
+        t += 2;
+    }
+    // The final pair contributes at most its even term. Preserve a negative
+    // even term if the pair sum is nonnegative at the finite-lag boundary.
+    let last = if even + odd >= 0.0 || even > 0.0 {
+        even
+    } else {
+        0.0
+    };
+    sum.total().mul_add(2.0, -1.0) + last
+}
+
 /// Direct biased autocovariances on centered halves, with between-half information.
 #[expect(
     clippy::float_cmp,
@@ -870,17 +1103,27 @@ fn estimate_values(
     // Each caller supplies disposable scratch. Retain the pooled origin before centering.
     let origin = values[0];
     let mut means = Vec::with_capacity(2 * input.chains().len());
-    let mut variances = CompensatedSum::default();
+    let mut batch = [CompensatedSum::default(); LAG_BATCH];
     for (index, half) in values.chunks_exact_mut(n).enumerate() {
         let anchor = half[0];
-        let delta = |x| scaling.difference(x, anchor) / scaling.scale;
-        let mean = compensated_sum(half.iter().map(|&x| delta(x))) / n_float;
         let mut varies = false;
+        let mut sum = CompensatedSum::default();
         for x in &mut *half {
             varies |= *x != anchor;
-            *x = delta(*x) - mean;
+            *x = scaling.difference(*x, anchor) / scaling.scale;
+            sum.add(*x);
         }
-        let variance = compensated_sum(half.iter().map(|x| x * x)) / n_float;
+        let mean = sum.total() / n_float;
+        for x in &mut *half {
+            *x -= mean;
+        }
+        let variance = if n < LAG_BATCH {
+            let variance = compensated_sum(half.iter().map(|x| x * x)) / n_float;
+            batch[0].add(variance);
+            variance
+        } else {
+            add_covariances(&mut batch, half, 0)
+        };
         if !variance.is_finite() || (variance <= 0.0 && varies) {
             return Err(MonteCarloError::UnresolvedVariance {
                 chain_index: index / 2,
@@ -888,10 +1131,9 @@ fn estimate_values(
             });
         }
         means.push(scaling.difference(anchor, origin) / scaling.scale + mean);
-        variances.add(variance);
     }
     let m = count_as_f64(means.len());
-    let variance_sum = variances.total();
+    let variance_sum = batch[0].total();
     if variance_sum <= 0.0 {
         return Err(MonteCarloError::NoWithinChainVariation);
     }
@@ -902,40 +1144,29 @@ fn estimate_values(
     let between = compensated_sum(means.iter().map(|&x| (x - grand_mean).powi(2))) / (m - 1.0);
     let marginal = biased_within + between;
     positive(marginal)?;
-    let rho = |lag| {
-        let covariance = compensated_sum(values.chunks_exact(n).map(|half| {
-            compensated_sum(half.iter().zip(&half[lag..]).map(|(a, b)| a * b)) / n_float
-        })) / m;
+
+    // Short halves use scalar sums. Otherwise the variance pass already
+    // filled the first batch, and we only refill it for requested pairs.
+    let mut start = 0;
+    let rho = |lag: usize| {
+        let covariance = if n < LAG_BATCH {
+            compensated_sum(values.chunks_exact(n).map(|half| {
+                compensated_sum(half.iter().zip(&half[lag..]).map(|(a, b)| a * b)) / n_float
+            })) / m
+        } else {
+            if !(start..start + LAG_BATCH).contains(&lag) {
+                start = lag;
+                batch.fill(CompensatedSum::default());
+                for half in values.chunks_exact(n) {
+                    add_covariances(&mut batch, half, lag);
+                }
+            }
+            batch[lag - start].total() / m
+        };
         1.0 - (within - covariance) / marginal
     };
-    let mut correlations = vec![0.0; n];
-    correlations[0] = 1.0;
-    let mut even = 1.0;
-    let mut odd = rho(1);
-    correlations[1] = odd;
-    let mut t = 1;
-    while t < n.saturating_sub(3) && even + odd > 0.0 {
-        even = rho(t + 1);
-        odd = rho(t + 2);
-        if even + odd >= 0.0 {
-            correlations[t + 1] = even;
-            correlations[t + 2] = odd;
-        }
-        t += 2;
-    }
-    let last_even = t - 1;
-    if even > 0.0 {
-        correlations[last_even] = even;
-    }
-    for index in (1..t.saturating_sub(3)).step_by(2) {
-        let previous = correlations[index - 1] + correlations[index];
-        if correlations[index + 1] + correlations[index + 2] > previous {
-            correlations[index + 1] = previous * 0.5;
-            correlations[index + 2] = previous * 0.5;
-        }
-    }
-    let time = compensated_sum(correlations[..last_even].iter().copied()).mul_add(2.0, -1.0)
-        + correlations[last_even];
+
+    let time = split_time(n, rho);
     if !time.is_finite() {
         return Err(MonteCarloError::NumericalFailure);
     }
@@ -949,16 +1180,6 @@ fn estimate_values(
         counts: SampleCounts::from_input(input),
         regularized: time < bound,
     })
-}
-
-fn sorted_original(input: &RankedRhatInput<'_>) -> Vec<f64> {
-    let mut sorted: Vec<_> = input
-        .chains()
-        .iter()
-        .flat_map(|chain| chain.iter().copied())
-        .collect();
-    sorted.sort_unstable_by(f64::total_cmp);
-    sorted
 }
 
 /// Bounds/counts are checked before converting an order-statistic position.
@@ -1036,12 +1257,21 @@ fn interpolate_inexact_span(lower: f64, upper: f64, fraction: f64) -> f64 {
 }
 
 /// Type 7 with anchored/convex interpolation to avoid finite-range overflow.
-fn quantile(sorted: &[f64], p: QuantileProbability) -> f64 {
-    let position = count_as_f64(sorted.len() - 1) * p.0;
+fn quantile(draws: &mut [f64], p: QuantileProbability) -> f64 {
+    quantile_from_order(draws.len(), p, |index| {
+        adjacent_order_statistics(draws, index)
+    })
+}
+
+fn quantile_from_order(
+    count: usize,
+    p: QuantileProbability,
+    adjacent: impl FnOnce(usize) -> (f64, f64),
+) -> f64 {
+    let position = count_as_f64(count - 1) * p.0;
     let index = order_index(position.floor());
     let fraction = position - position.floor();
-    let lower = sorted[index];
-    let upper = sorted[(index + 1).min(sorted.len() - 1)];
+    let (lower, upper) = adjacent(index);
     #[expect(clippy::float_cmp, reason = "only an exact half selects the midpoint")]
     if fraction == 0.5 {
         return lower.midpoint(upper);
@@ -1101,5 +1331,22 @@ fn positive(value: f64) -> Result<(), MonteCarloError> {
         Ok(())
     } else {
         Err(MonteCarloError::NumericalFailure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_time;
+
+    #[test]
+    fn split_time_caps_rising_pairs_and_stops_on_the_raw_pair() {
+        // Pair sums 1.5, 0.5, 1.0, 0.75 cap to 1.5, 0.5, 0.5, 0.5.
+        // The next pair is negative, so only its positive even term counts.
+        // Indexing past it would also fail the test.
+        let lags = [
+            1.0, 0.5, 0.125, 0.375, 0.75, 0.25, 0.125, 0.625, 0.125, -0.5,
+        ];
+        let time = split_time(20, |lag| lags[lag]);
+        assert_eq!(time.to_bits(), 5.125_f64.to_bits());
     }
 }

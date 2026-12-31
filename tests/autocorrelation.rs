@@ -35,10 +35,12 @@ fn short_constant_and_nonfinite_inputs_are_explicit_errors() {
         [f64::MAX, f64::MAX],
         [f64::MIN_POSITIVE, f64::MIN_POSITIVE],
     ] {
-        assert_eq!(
-            Autocorrelation::estimate(&samples, 0),
-            Err(AutocorrelationError::ConstantTrace)
-        );
+        for max_lag in [0, 1] {
+            assert_eq!(
+                Autocorrelation::estimate(&samples, max_lag),
+                Err(AutocorrelationError::ConstantTrace)
+            );
+        }
     }
     for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(matches!(
@@ -184,6 +186,9 @@ fn isolated_one_ulp_outlier_matches_exact_covariances() {
     for (background, outlier) in [(f64::MAX, f64::MAX.next_down()), (0.0, f64::from_bits(1))] {
         let mut samples = [background; 8];
         samples[7] = outlier;
+        let zero = Autocorrelation::estimate(&samples, 0).unwrap();
+        assert_eq!(zero.sample_count(), 8);
+        assert_eq!(zero.values(), &[1.0]);
         let acf = Autocorrelation::estimate(&samples, 7).unwrap();
         assert_eq!(acf.values().len(), 8);
         assert_relative_eq!(acf.values()[0], 1.0);

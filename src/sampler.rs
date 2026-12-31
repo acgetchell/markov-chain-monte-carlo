@@ -1097,6 +1097,7 @@ impl<S, T: Target<S> + ?Sized, P: Proposal<S>, R: Rng + ?Sized> Sampler<'_, S, T
     /// Returns [`ObservedStreamError::Step`] on the first step failure, or
     /// [`ObservedStreamError::Accumulation`] when the accumulator rejects a
     /// measurement.
+    #[inline]
     pub fn run_observing_into<O, A>(
         &mut self,
         steps: usize,

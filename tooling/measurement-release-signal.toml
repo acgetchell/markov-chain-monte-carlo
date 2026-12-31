@@ -37,8 +37,10 @@ scope = "release-signal"
 [suites.measurement.probes]
 cargo = [ "cargo", "--version" ]
 rustc = [ "rustc", "--version", "--verbose" ]
-criterion = [ "python", "-c", "import json,tomllib; from pathlib import Path; d=tomllib.loads(Path('Cargo.lock').read_text(encoding='utf-8')); print(json.dumps([p for p in d['package'] if p['name']=='criterion'],sort_keys=True))" ]
 build-policy = [ "research-repo-tools", "performance", "cargo-fingerprint" ]
+
+[suites.measurement.dependency-records]
+criterion = "Cargo.lock"
 
 [suites.measurement.phases.baseline]
 command = [ "cargo", "bench", "--locked", "--bench", "stepping", "--", "--save-baseline=retained", "--noplot" ]

@@ -59,6 +59,21 @@ fn ess_and_rate_have_sample_and_wall_clock_units() {
 }
 
 #[test]
+fn split_rhat_includes_uncached_means_and_the_last_unpaired_chain() {
+    // Each half has variance 2. Means 1 through 33 occur twice, so their
+    // unbiased variance is 2 * sum((i - 17)^2) / 65 = 5984 / 65.
+    let chains: Vec<_> = (0..33)
+        .map(|i| {
+            let x = f64::from(i);
+            [x, x + 2.0, x, x + 2.0]
+        })
+        .collect();
+    let borrowed: Vec<_> = chains.iter().map(<[f64; 4]>::as_slice).collect();
+    let rhat = SplitRhat::estimate(&borrowed).unwrap();
+    assert_relative_eq!(rhat.value(), (6049.0_f64 / 130.0).sqrt(), epsilon = 1e-14);
+}
+
+#[test]
 fn split_rhat_matches_exact_between_and_within_variance() {
     let left = [0.0, 2.0, 0.0, 2.0];
     let right = [2.0, 4.0, 2.0, 4.0];

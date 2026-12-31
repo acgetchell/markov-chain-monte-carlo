@@ -8,10 +8,10 @@ use std::{
 };
 
 use markov_chain_monte_carlo::{
-    Autocorrelation, BinningAnalysis, ChainId, CombinedRhat, DiagnosticTiming, EssEstimate,
-    EssEstimator, FoldedRankNormalizedSplitRhat, IntegratedAutocorrelationTime, MeanMcse,
-    MonteCarloError, OnlineStats, PooledRanks, QuantileMcse, RankNormalizedSplitRhat, SplitRhat,
-    TailEss, Trace,
+    Autocorrelation, BinningAnalysis, ChainId, DiagnosticTiming, EssEstimate,
+    FoldedRankNormalizedSplitRhat, IntegratedAutocorrelationTime, MeanMcse, MonteCarloError,
+    MultiChainDiagnostics, OnlineStats, QuantileDiagnostics, QuantileMcse, RankNormalizedSplitRhat,
+    SplitRhat, Trace,
 };
 use serde_json::{Value, json};
 
@@ -137,7 +137,8 @@ fn observable_json(run: &ObservableRun<'_>) -> Result<Value, ExampleError> {
 
 fn prefix_json(run: &ObservableRun<'_>, length: usize) -> Result<Value, ExampleError> {
     let chains: Vec<_> = run.draws.iter().map(|draws| &draws[..length]).collect();
-    let ranks = PooledRanks::from_chains(&chains)?;
+    let diagnostics = MultiChainDiagnostics::new(&chains)?;
+    let ranks = diagnostics.pooled_ranks();
     let by_chain: Vec<_> = (0..ranks.chain_count())
         .map(|index| {
             json!({
@@ -150,28 +151,23 @@ fn prefix_json(run: &ObservableRun<'_>, length: usize) -> Result<Value, ExampleE
         .map(|times| DiagnosticTiming::try_new(times.iter().copied().sum(), chains.len(), length))
         .transpose()?;
     let timing_reason = "prefix_not_timed";
-    let rhat = CombinedRhat::estimate(&chains)?;
-    let tail = TailEss::estimate(&chains)?;
-    let quantiles: Vec<_> = [
-        (0.05, tail.lower()),
-        (
-            0.5,
-            EssEstimate::estimate(&chains, EssEstimator::Quantile(0.5)),
-        ),
-        (0.95, tail.upper()),
-    ]
-    .into_iter()
-    .map(|(probability, ess)| {
-        let mcse = QuantileMcse::estimate(&chains, probability);
-        json!({
-            "probability": probability,
-            "ess": ess_json(ess, timing.as_ref(), timing_reason),
-            "mcse": metric(mcse.map(QuantileMcse::value)),
-            "quantile": mcse.ok().map(QuantileMcse::quantile),
-            "interval": mcse.ok().map(QuantileMcse::interval),
+    let rhat = diagnostics.combined_rhat();
+    let tail = diagnostics.tail_ess();
+    let quantiles: Vec<_> = [0.05, 0.5, 0.95]
+        .into_iter()
+        .map(|probability| {
+            let result = diagnostics.quantile(probability);
+            let ess = result.map(QuantileDiagnostics::ess);
+            let mcse = result.and_then(QuantileDiagnostics::mcse);
+            json!({
+                "probability": probability,
+                "ess": ess_json(ess, timing.as_ref(), timing_reason),
+                "mcse": metric(mcse.map(QuantileMcse::value)),
+                "quantile": mcse.ok().map(QuantileMcse::quantile),
+                "interval": mcse.ok().map(QuantileMcse::interval),
+            })
         })
-    })
-    .collect();
+        .collect();
     let single: Vec<_> = chains
         .iter()
         .enumerate()
@@ -189,14 +185,14 @@ fn prefix_json(run: &ObservableRun<'_>, length: usize) -> Result<Value, ExampleE
             "elapsed_seconds": timing.map(|timing| timing.elapsed().as_secs_f64())},
         "ranks": by_chain,
         "rhat": {
-            "classical": metric(SplitRhat::estimate(&chains).map(SplitRhat::value)),
+            "classical": metric(diagnostics.split_rhat().map(SplitRhat::value)),
             "rank_normalized": metric(rhat.rank_normalized().map(RankNormalizedSplitRhat::value)),
             "folded": metric(rhat.folded().map(FoldedRankNormalizedSplitRhat::value)),
             "combined": optional_metric(rhat.value(), "component_unavailable"),
         },
         "ess": {
-            "mean": ess_json(EssEstimate::estimate(&chains, EssEstimator::Mean), timing.as_ref(), timing_reason),
-            "bulk": ess_json(EssEstimate::estimate(&chains, EssEstimator::Bulk), timing.as_ref(), timing_reason),
+            "mean": ess_json(diagnostics.mean_ess(), timing.as_ref(), timing_reason),
+            "bulk": ess_json(diagnostics.bulk_ess(), timing.as_ref(), timing_reason),
             "tail": {"estimate": optional_metric(tail.value(), "component_unavailable"),
                 "relative": tail.relative(), "rate": timing.as_ref().map_or_else(
                     || unavailable(timing_reason),
@@ -208,7 +204,7 @@ fn prefix_json(run: &ObservableRun<'_>, length: usize) -> Result<Value, ExampleE
                 "lower": ess_json(tail.lower(), timing.as_ref(), timing_reason),
                 "upper": ess_json(tail.upper(), timing.as_ref(), timing_reason)},
         },
-        "mean_mcse": metric(MeanMcse::estimate(&chains).map(MeanMcse::value)),
+        "mean_mcse": metric(diagnostics.mean_mcse().map(MeanMcse::value)),
         "pooled_sample_sd": match spread { Ok(stats) => optional_metric(stats.sample_std_dev(), "insufficient_samples"), Err(error) => failure(&error) },
         "quantiles": quantiles, "single_chain": single,
     }))

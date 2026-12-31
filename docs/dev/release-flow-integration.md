@@ -1,6 +1,6 @@
 # Release flow integration
 
-The [release guide](../RELEASING.md) and [recovery guide](../RECOVERING_RELEASES.md) follow RRT 0.3.7's shipped Cargo workflow. The Just recipes invoke the
+The [release guide](../RELEASING.md) and [recovery guide](../RECOVERING_RELEASES.md) follow RRT 0.3.8's shipped Cargo workflow. The Just recipes invoke the
 locked controller. Each clean checkout uses a stable external controller environment so a fresh shell can resume the same journal.
 
 | MCMC policy | What the shared commands verify |
@@ -18,7 +18,7 @@ The MCMC candidate integration fixture interrupts the second trial, resumes the 
 It runs the receiver, verifier and final inventory check with all four assets. It rejects both a substituted crate and a replacement with the same bytes
 under a new asset ID. The publishing fixture checks the immutable target and registry checksum.
 
-RRT's public consumer fixtures exercise the provider operations in disposable repositories. With the v0.3.7 supplier source at `$RRT_SOURCE`,
+RRT's public consumer fixtures exercise the provider operations in disposable repositories. With the v0.3.8 supplier source at `$RRT_SOURCE`,
 run these from the prepared MCMC environment. The fixtures import the installed package and supply GitHub and crates.io responses locally.
 
 ```bash

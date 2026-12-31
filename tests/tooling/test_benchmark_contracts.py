@@ -112,7 +112,11 @@ def test_measurement_configuration_preserves_the_release_signal() -> None:
     assert dict(config.context) == {"suite": "stepping", "scope": "release-signal"}
 
 
-def test_cargo_build_probe_runs_from_an_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("setting", "first", "second"),
+    [("CARGO_PROFILE_BENCH_LTO", "thin", "fat"), ("CARGO_BUILD_PROFILE", "dev", "release")],
+)
+def test_cargo_build_probe_runs_from_an_export(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, first: str, second: str) -> None:
     """Both declarations must work with the installed CLI from a directory containing only Cargo.toml."""
     local = load_measurement(REPO_ROOT, "tooling/benchmark.toml")
     scheduled = load_measurement(REPO_ROOT, "tooling/measurement-release-signal.toml")
@@ -121,11 +125,13 @@ def test_cargo_build_probe_runs_from_an_export(tmp_path: Path, monkeypatch: pyte
     release = scheduled.suites[0].measurement.measurement
     probe = dict(release.probes)["build-policy"]
     assert probe == dict(local.probes)["build-policy"] == ("research-repo-tools", "performance", "cargo-fingerprint")
-    assert {"context.tool.build-policy", "context.tool.criterion"} <= set(release.compatible)
+    assert release.dependency_records == (("criterion", "Cargo.lock"),)
+    assert "criterion" not in dict(release.probes)
+    assert {"context.tool.build-policy", "context.dependency.criterion", "context.dependency-record.criterion"} <= set(release.compatible)
     shutil.copyfile(REPO_ROOT / "Cargo.toml", tmp_path / "Cargo.toml")
 
-    def observe(lto: str) -> str:
-        monkeypatch.setenv("CARGO_PROFILE_BENCH_LTO", lto)
+    def observe(value: str) -> str:
+        monkeypatch.setenv(setting, value)
         host = capture_host(tmp_path, probes=(("build-policy", probe),))
         result = dict(host.tools)["build-policy"]
         assert result is not None
@@ -136,7 +142,7 @@ def test_cargo_build_probe_runs_from_an_export(tmp_path: Path, monkeypatch: pyte
         assert re.fullmatch(r"[0-9a-f]{64}", digest)
         return digest
 
-    assert observe("thin") != observe("fat")
+    assert observe(first) != observe(second)
 
 
 def test_complete_release_declaration_covers_every_native_workload() -> None:

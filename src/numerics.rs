@@ -25,7 +25,7 @@ pub(crate) fn compensated_sum(values: impl IntoIterator<Item = f64>) -> f64 {
 
 /// Independent Kahan state for one ordered sum of scaled finite terms.
 ///
-/// Incremental access lets the ACF accumulate several lag covariances together
+/// Incremental access lets ACF and ESS accumulate lag covariances together
 /// without changing the arithmetic order within any individual covariance.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CompensatedSum {
@@ -51,22 +51,59 @@ impl CompensatedSum {
     }
 }
 
+/// Number of independent lag sums to advance in a single pass on long traces.
+pub(crate) const LAG_BATCH: usize = 12;
+
+/// Unnormalized covariance sums for consecutive lags on one centered series.
+///
+/// Each lag sees the same products in the same order as a scalar traversal.
+/// Finish unequal tails separately. Adding even a zero for a missing term
+/// can change the Kahan correction. Lags past the last sample stay zero.
+#[must_use]
+pub(crate) fn lag_covariances<const WIDTH: usize>(
+    centered: &[f64],
+    first_lag: usize,
+) -> [f64; WIDTH] {
+    let mut sums = [CompensatedSum::default(); WIDTH];
+    let right = &centered[first_lag..];
+    let common_len = right.len().saturating_sub(WIDTH - 1);
+    for (&left, window) in centered.iter().zip(right.array_windows::<WIDTH>()) {
+        for (sum, &right) in sums.iter_mut().zip(window) {
+            sum.add(left * right);
+        }
+    }
+    for (offset, sum) in sums.iter_mut().take(right.len()).enumerate() {
+        let lag = first_lag + offset;
+        for (&left, &right) in centered[common_len..]
+            .iter()
+            .zip(&centered[common_len + lag..])
+        {
+            sum.add(left * right);
+        }
+    }
+    sums.map(|sum| sum.total())
+}
+
 /// Return a rounded sum and its rounding error, using `FastTwoSum`.
 ///
 /// Ordering by magnitude makes the decomposition exact for a finite sum.
 /// An overflowing sum is returned directly so callers can handle its range.
 pub(crate) fn sum_with_roundoff(left: f64, right: f64) -> (f64, f64) {
+    let (sum, error) = finite_sum_with_roundoff(left, right);
+    (sum, if sum.is_finite() { error } else { 0.0 })
+}
+
+/// Apply `FastTwoSum` without a separate overflow check on the residual.
+/// Callers must bound the sum or discard the update if the sum is nonfinite.
+#[inline]
+pub(crate) fn finite_sum_with_roundoff(left: f64, right: f64) -> (f64, f64) {
     let (larger, smaller) = if left.abs() >= right.abs() {
         (left, right)
     } else {
         (right, left)
     };
     let sum = larger + smaller;
-    if sum.is_finite() {
-        (sum, smaller - (sum - larger))
-    } else {
-        (sum, 0.0)
-    }
+    (sum, smaller - (sum - larger))
 }
 
 /// Recover the signed excess relative to `MAX` and its roundoff for a sum
@@ -130,6 +167,7 @@ pub(crate) const fn count_as_f64(count: usize) -> f64 {
 /// subtraction `0.180625 - q*q`. Callers own the domain check and reflect
 /// upper-tail ranks before division so that computing `1 - p` never loses tail
 /// precision.
+#[inline]
 pub(crate) fn inverse_normal_lower_tail(p: f64) -> f64 {
     let q = p - 0.5;
     if q >= -0.425 {
@@ -224,7 +262,44 @@ fn polynomial(x: f64, coefficients: &[f64; 8]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{compensated_sum, inverse_normal_lower_tail, overflow_roundoff};
+    use super::{
+        LAG_BATCH, compensated_sum, inverse_normal_lower_tail, lag_covariances, overflow_roundoff,
+    };
+
+    #[test]
+    fn batched_covariances_preserve_scalar_order_and_unequal_tails() {
+        fn check<const WIDTH: usize>(input: &[f64]) {
+            for first_lag in 0..input.len() {
+                let batch = lag_covariances::<WIDTH>(input, first_lag);
+                for (offset, actual) in batch.into_iter().enumerate() {
+                    let lag = first_lag + offset;
+                    let scalar = compensated_sum(
+                        input
+                            .iter()
+                            .zip(input.iter().skip(lag))
+                            .map(|(left, right)| left * right),
+                    );
+                    assert_eq!(
+                        actual.to_bits(),
+                        scalar.to_bits(),
+                        "count={}, width={WIDTH}, first_lag={first_lag}, lag={lag}",
+                        input.len()
+                    );
+                }
+            }
+        }
+
+        let half_ulp = f64::EPSILON / 2.0;
+        let samples = [
+            1.0, half_ulp, -1.0, half_ulp, 0.25, -0.5, -half_ulp, 0.0, 0.75, -1.0, 1.0, half_ulp,
+        ]
+        .repeat(3);
+        // Cover partial batches, a one-term common prefix and longer prefixes.
+        for count in 2..=samples.len() {
+            check::<4>(&samples[..count]);
+            check::<LAG_BATCH>(&samples[..count]);
+        }
+    }
 
     #[test]
     fn overflow_midpoint_comparison_preserves_a_small_correction_after_cancellation() {

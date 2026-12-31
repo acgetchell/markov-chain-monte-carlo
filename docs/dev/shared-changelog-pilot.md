@@ -117,9 +117,8 @@ and PR review; #157 can close when the adoption is merged.
 ## Upgrading the shared package
 
 1. Run `just shared-python-plan VERSION` for the candidate exact published version.
-2. Review the plan, then run `just shared-python-update VERSION`. This updates all three
-   shared-package pins, Python mirrors, lockfile, environment, and notebook kernel.
-   Align the dependency source, isolated release pins and resolution cutoffs, and reusable Dependabot workflow.
+2. Review the plan, including the signer and reusable Dependabot workflow, then run `just shared-python-update VERSION PLAN_ID`.
+   Align the dependency source and follow the [adoption checklist](DEVELOPING.md#adopt-a-shared-tooling-release).
 3. Repeat preview, generation, repeated generation, prospective-date, failure
    preservation, and root/archive extraction comparisons. Review package policy
    changes and generated history.

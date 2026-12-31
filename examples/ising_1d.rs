@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use markov_chain_monte_carlo::prelude::in_place::*;
 use markov_chain_monte_carlo::prelude::{
     Autocorrelation, AutocorrelationError, ChainId, CombinedRhat, DiagnosticTimingError,
-    EssEstimate, EssEstimator, MeanMcse, MonteCarloError, OnlineStats, PooledRankError, SplitRhat,
+    EssEstimate, MeanMcse, MonteCarloError, MultiChainDiagnostics, OnlineStats, SplitRhat,
     SplitRhatError, StatisticsError, TailEss, Trace, TraceError, TraceRecorder, TraceStepOutcome,
 };
 use rand::rngs::StdRng;
@@ -62,12 +62,8 @@ enum ExampleError {
     Statistics(StatisticsError),
     /// Invalid inputs for the multi-chain report.
     Rhat(SplitRhatError),
-    /// Pooled plot ranks could not be constructed.
-    Ranks(PooledRankError),
     /// Production timing could not be paired with diagnostic inputs.
     Timing(DiagnosticTimingError),
-    /// Structurally invalid multi-chain ESS/MCSE inputs.
-    Precision(MonteCarloError),
     /// Output directory creation or CSV/JSON artifact I/O failed.
     Io(io::Error),
     /// JSON diagnostic export failed.
@@ -89,9 +85,7 @@ impl fmt::Display for ExampleError {
             ),
             Self::Statistics(err) => write!(f, "{err}"),
             Self::Rhat(err) => write!(f, "{err}"),
-            Self::Ranks(err) => write!(f, "{err}"),
             Self::Timing(err) => write!(f, "{err}"),
-            Self::Precision(err) => write!(f, "{err}"),
             Self::Io(err) => write!(f, "{err}"),
             Self::Json(err) => write!(f, "{err}"),
         }
@@ -106,9 +100,7 @@ impl Error for ExampleError {
             Self::Autocorrelation { source, .. } => Some(source),
             Self::Statistics(err) => Some(err),
             Self::Rhat(err) => Some(err),
-            Self::Ranks(err) => Some(err),
             Self::Timing(err) => Some(err),
-            Self::Precision(err) => Some(err),
             Self::Io(err) => Some(err),
             Self::Json(err) => Some(err),
         }
@@ -139,21 +131,9 @@ impl From<SplitRhatError> for ExampleError {
     }
 }
 
-impl From<PooledRankError> for ExampleError {
-    fn from(err: PooledRankError) -> Self {
-        Self::Ranks(err)
-    }
-}
-
 impl From<DiagnosticTimingError> for ExampleError {
     fn from(err: DiagnosticTimingError) -> Self {
         Self::Timing(err)
-    }
-}
-
-impl From<MonteCarloError> for ExampleError {
-    fn from(err: MonteCarloError) -> Self {
-        Self::Precision(err)
     }
 }
 
@@ -494,10 +474,18 @@ fn precision_diagnostics(trace: &Trace, chain_ids: &[ChainId]) -> Result<Vec<Val
             .collect::<Result<_, _>>()?;
         let chains: Vec<&[f64]> = columns.iter().map(Vec::as_slice).collect();
         let summary = OnlineStats::try_from_iter(columns.iter().flatten().copied())?;
-        let mean_error = MeanMcse::estimate(&chains);
-        let bulk = EssEstimate::estimate(&chains, EssEstimator::Bulk);
-        let tails = TailEss::estimate(&chains);
-        let rhat = CombinedRhat::estimate(&chains);
+        let (mean_error, bulk, tails, rhat) = match MultiChainDiagnostics::new(&chains) {
+            Ok(report) => (
+                report.mean_mcse(),
+                report.bulk_ess(),
+                Ok(report.tail_ess()),
+                Ok(report.combined_rhat()),
+            ),
+            Err(error) => {
+                let input = MonteCarloError::Input(error);
+                (Err(input), Err(input), Err(input), Err(error))
+            }
+        };
 
         println!("\nMulti-chain {name}: pooled mean={:?}", summary.mean());
         println!("  {name} mean MCSE: {:?}", mean_error.map(MeanMcse::value));

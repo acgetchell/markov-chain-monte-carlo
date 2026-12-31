@@ -15,6 +15,8 @@ from research_repo_tools.cargo_examples import discover_examples
 from research_repo_tools.just_inspect import dry_run, inspect_justfile
 from research_repo_tools.process import run_command
 
+from tests.tooling.support_evidence import RETAINED_V053, fixture_git, isolate_git
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -27,6 +29,12 @@ def test_offline_reporting_and_explicit_measurement_boundary() -> None:
     assert "--allow-git-mutations" in dry_run(REPO_ROOT, "performance-local").stderr
     for gate in ("check", "ci", "setup", "update"):
         assert "research-repo-tools review " not in dry_run(REPO_ROOT, gate).stderr
+
+
+def test_shared_cleanup_forwards_preview_and_retention_separately_from_cargo() -> None:
+    preview = dry_run(REPO_ROOT, "clean", ["--dry-run", "--keep-root", "../another project"])
+    assert shlex.split(preview.stderr) == ["uv", "run", "--no-cache", "--locked", "--no-sync", "--no-python-downloads", "research-repo-tools", "clean", "$@"]
+    assert dry_run(REPO_ROOT, "clean-build").stderr.rstrip().endswith("toolchain run -- cargo clean")
 
 
 def test_scientific_checks_and_full_platform_ci_remain_wired() -> None:
@@ -202,6 +210,14 @@ def test_benchmark_workflow_verifies_and_confirms_the_same_transfer() -> None:
     assert "performance measure" not in yaml.safe_dump(jobs)
 
 
+def test_tools_check_inspects_the_existing_environment_without_sync() -> None:
+    commands = [shlex.split(line) for line in dry_run(REPO_ROOT, "tools-check").stderr.splitlines()]
+    assert any(command[-3:] == ["validation", "require", "jq"] for command in commands)
+    for command in commands:
+        assert {"--locked", "--no-sync", "--no-python-downloads"} <= set(command)
+    assert commands[-1][-3:] == ["toolchain", "check", "$@"]
+
+
 def test_setup_separates_full_installation_from_selected_tools() -> None:
     # RRT starts from tooling alone, then replaces the environment with dev.
     groups = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]
@@ -290,7 +306,7 @@ def test_security_workflows_cover_owned_inputs_and_fail_on_findings() -> None:
     osv = shlex.split(dry_run(REPO_ROOT, "audit").stderr)
     lockfiles = osv[osv.index("osv") + 1 :]
     assert set(lockfiles) == set(select_files(REPO_ROOT, include=("Cargo.lock", "**/Cargo.lock", "uv.lock", "**/uv.lock")))
-    assert shlex.split(dry_run(REPO_ROOT, "security-secrets").stderr)[-2:] == ["security", "secrets"]
+    assert shlex.split(dry_run(REPO_ROOT, "security-secrets").stderr)[-3:] == ["security", "secrets", "$@"]
     for scanner, recipe in (("osv", "audit"), ("gitleaks", "security-secrets")):
         workflow = yaml.safe_load((REPO_ROOT / f".github/workflows/{scanner}.yml").read_bytes())
         events = workflow.get("on", workflow.get(True))
@@ -312,39 +328,58 @@ def test_security_workflows_cover_owned_inputs_and_fail_on_findings() -> None:
         assert upload["with"]["if-no-files-found"] == "error"
 
 
+@pytest.fixture
+def secret_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Scan a disposable checkout with MCMC's pinned scanner and no ambient Git settings."""
+    isolate_git(tmp_path, monkeypatch)
+    for name in ("pyproject.toml", ".python-version", "rust-toolchain.toml"):
+        shutil.copyfile(REPO_ROOT / name, tmp_path / name)
+    fixture_git(tmp_path, "init", "--quiet", "--template=")
+    fixture_git(tmp_path, "commit", "--quiet", "--allow-empty", "-m", "fixture")
+    return tmp_path
+
+
+def test_gitleaks_verified_release_can_be_audited(secret_checkout: Path) -> None:
+    from research_repo_tools import config, security
+
+    assert not (REPO_ROOT / ".gitleaks.toml").exists()
+    settings = config.load(root=secret_checkout)
+    run = secret_checkout / RETAINED_V053
+    run.mkdir(parents=True)
+    for name in ("run.json", "evidence.json"):
+        shutil.copyfile(REPO_ROOT / RETAINED_V053 / name, run / name)
+    assert security.scan_secrets(settings) == 0
+    assert security.scan_secrets(settings, include_verified_tukey=True) == 1
+    (run / "run.json").write_bytes((run / "run.json").read_bytes() + b"\n")
+    assert security.scan_secrets(settings) == 1
+
+
 @pytest.mark.parametrize(
-    ("record", "archived", "expected_exit"),
+    ("record", "archived"),
     [
-        ('  "tukey.json": "{fences}"', True, 0),
-        ('  "tukey.json": "{prefix}', True, 0),
-        ('key.json": "{fences}"', True, 0),
-        ('  "key.json": "{fences}"', True, 3),
-        ('  "api_key": "{other}"', True, 3),
-        ('  "tukey.json": "{other}"', True, 3),
-        ('  "tukey.json": "{fences}"', False, 3),
+        ('  "tukey.json": "{fences}"', True),
+        ('  "tukey.json": "{prefix}', True),
+        ('key.json": "{fences}"', True),
+        ('  "key.json": "{fences}"', True),
+        ('  "api_key": "{other}"', True),
+        ('  "tukey.json": "{other}"', True),
+        ('  "tukey.json": "{fences}"', False),
     ],
 )
-def test_gitleaks_benchmark_scope(tmp_path: Path, record: str, *, archived: bool, expected_exit: int) -> None:
-    """Cover complete and chunked numeric fields and preserve unrelated detections."""
-    from research_repo_tools import config, toolchain, toolchain_config
+def test_gitleaks_benchmark_scope(secret_checkout: Path, record: str, *, archived: bool) -> None:
+    """Unverified fragments must block the scan even inside the real archive layout."""
+    from research_repo_tools import config, security
 
     archive = Path("docs/performance/runs/runs") / ("a" * 64)
-    source = tmp_path / (archive if archived else Path("other")) / "run.json"
+    source = secret_checkout / (archive if archived else Path("other")) / "run.json"
     source.parent.mkdir(parents=True)
     fences = base64.b64encode(b"[14181.6878609986,12.872,73.30,57.8]").decode("ascii")
     other = base64.b64encode(b'[14181.6878609986,12.872,73.30,"public fixture"]').decode("ascii")
     source.write_bytes(record.format(fences=fences, prefix=fences[:37], other=other).encode("ascii") + b"\n")
 
-    runtime = toolchain.Runtime(toolchain_config.load(config.load(root=REPO_ROOT)), tools=["gitleaks"])
-    scanner = next(status for status in runtime.inspect() if status.name == "gitleaks")
-    assert scanner.ok, scanner
-    result = run_command(
-        scanner.path,
-        ["dir", ".", "--config", str(REPO_ROOT / ".gitleaks.toml"), "--redact=100", "--ignore-gitleaks-allow", "--exit-code=3"],
-        cwd=tmp_path,
-        check=False,
-    )
-    assert result.returncode == expected_exit, result.stderr
+    assert security.scan_secrets(config.load(root=secret_checkout)) == 1
+    findings = json.loads((secret_checkout / "target/security/gitleaks-working.json").read_bytes())
+    assert {Path(item["File"]) for item in findings} == {source.relative_to(secret_checkout)}
 
 
 def test_python_annotation_policy_and_review_exclusions_remain_precise() -> None:
@@ -367,6 +402,7 @@ def test_managed_update_preserves_python_tool_policy_without_setup() -> None:
     assert config["toolchain"]["inherit-python-tools"] is True
     assert config["toolchain"]["inherit-rust"] is True
     assert config["toolchain"]["inherit-rust-msrv"] is True
+    assert config["toolchain"]["rust-msrv-projects"] == ["diagnostic-backends"]
     assert all(tool in manifest["dependency-groups"]["dev"] for tool in ("pytest", "ruff", "ty"))
     for name in ("dprint", "rumdl"):
         assert name in config["toolchain"]["binaries"]
@@ -378,6 +414,30 @@ def test_managed_update_preserves_python_tool_policy_without_setup() -> None:
     python_update = dry_run(REPO_ROOT, "update-python-dependencies").stderr
     assert "uv run --isolated --locked --only-group tooling" in python_update
     assert "deps update-python --all-projects --adopt-supplier tooling" in python_update
+
+
+def test_diagnostic_backend_profiles_match_the_managed_root() -> None:
+    """Guard the independent workspace until RRT can check secondary profiles (RRT #417)."""
+    root = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    diagnostic = tomllib.loads((REPO_ROOT / "benches/diagnostic_backends/Cargo.toml").read_text(encoding="utf-8"))
+    for profile in ("dev", "release"):
+        assert diagnostic["profile"][profile]["trim-paths"] == root["profile"][profile]["trim-paths"] == "all"
+
+
+def test_supplier_workflows_follow_the_locked_release() -> None:
+    from importlib.metadata import version
+
+    manifest = tomllib.loads((REPO_ROOT / "pyproject.toml").read_bytes().decode("utf-8"))
+    policies = manifest["tool"]["research-repo-tools"]["toolchain"]["supplier-workflows"]
+    signer, caller = sorted(policies, key=lambda item: item["path"])
+    assert signer == {"path": ".github/workflows/ci.yml", "job": "release-evidence", "runner": "uvx"}
+    assert caller == {"path": ".github/workflows/dependabot-auto-merge.yml", "job": "approve-and-enable-auto-merge", "reusable": "dependabot-approve.yml"}
+    steps = yaml.safe_load((REPO_ROOT / signer["path"]).read_bytes())["jobs"][signer["job"]]["steps"]
+    setup = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert "==" + setup["with"]["version"] == manifest["tool"]["uv"]["required-version"]
+    pin = version("research-repo-tools")
+    assert any(f"--from research-repo-tools=={pin} " in step.get("run", "") for step in steps)
+    assert f" # v{pin}" in (REPO_ROOT / caller["path"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("unapproved", [False, True])
@@ -461,16 +521,20 @@ def test_scanner_setup_forwards_only_allowlisted_tools(scanner: str, monkeypatch
 
 
 def test_scan_excludes_nested_negative_fixtures_but_keeps_consumer_tests() -> None:
+    from research_repo_tools import config
     from research_repo_tools.selection import select_files
+    from research_repo_tools.semgrep import configured_rules
 
     command = shlex.split(dry_run(REPO_ROOT, "semgrep").stderr.replace("\\\n", " "))
     assert command[:8] == ["uv", "run", "--locked", "--group", "dev", "research-repo-tools", "semgrep", "scan"]
     includes = tuple(command[index + 1] for index, argument in enumerate(command) if argument == "--include")
     excludes = tuple(command[index + 1] for index, argument in enumerate(command) if argument == "--exclude")
-    rules = yaml.safe_load((REPO_ROOT / "semgrep.yaml").read_bytes())["rules"]
-    rule_paths = {path.removeprefix("/") for rule in rules for path in rule["paths"]["include"] if not path.startswith("/tests/semgrep/")}
+    rules = configured_rules(config.load(root=REPO_ROOT))
+    assert {"rrt.github-actions.external-action-sha-pinned", "rrt.github-actions.external-action-version-comment"} <= rules.keys()
+    rule_paths = {path.removeprefix("/") for rule in rules.values() for path in rule["paths"]["include"] if not path.startswith("/tests/semgrep/")}
     assert set(includes) == {f":(glob){path}" if "*" in path else path for path in rule_paths}
     selected = select_files(REPO_ROOT, include=includes, exclude=excludes)
+    assert {".github/workflows/ci.yml", ".github/actions/setup-toolchain/action.yml"} <= set(selected)
     assert {"src/lib.rs", "tests/public_api.rs", "tests/tooling/test_commands.py", "benches/diagnostic_backends/src/lib.rs", "docs/BENCHMARKING.md"} <= set(
         selected
     )

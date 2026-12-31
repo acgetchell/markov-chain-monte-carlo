@@ -137,11 +137,12 @@ impl PooledRanks {
                 });
             }
         }
-        let ranks = rank_transform(
-            chains.iter().flat_map(|chain| chain.iter().copied()),
-            count,
-            |rank| rank,
-        );
+        let ordered = sorted_draws(chains.iter().flat_map(|chain| chain.iter().copied()), count);
+        Ok(Self::from_ordered(chains, &ordered))
+    }
+
+    pub(super) fn from_ordered(chains: &[&[f64]], ordered: &[(usize, f64)]) -> Self {
+        let ranks = rank_transform(ordered, std::convert::identity);
         let mut start = 0;
         let chains = chains
             .iter()
@@ -152,7 +153,7 @@ impl PooledRanks {
                 range
             })
             .collect();
-        Ok(Self { ranks, chains })
+        Self { ranks, chains }
     }
 
     /// Borrow ranks for an original chain, in its original draw order.
@@ -202,6 +203,53 @@ fn checked_rank_count(current: usize, additional: usize) -> Result<usize, Pooled
         })
 }
 
+/// Select neighboring order statistics in a nonempty pool of finite draws.
+/// Partition at one index and scan the smaller side for the other. At the
+/// last index both endpoints are the maximum. Total order preserves signed zero.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "shared by validated diagnostics"
+)]
+pub(super) fn adjacent_order_statistics(values: &mut [f64], index: usize) -> (f64, f64) {
+    if index < values.len() / 2 {
+        let (left, pivot, _) = values.select_nth_unstable_by(index + 1, f64::total_cmp);
+        // Selecting index+1 always puts at least one draw on the left.
+        let lower = *left.select_nth_unstable_by(index, f64::total_cmp).1;
+        (lower, *pivot)
+    } else {
+        let (_, pivot, right) = values.select_nth_unstable_by(index, f64::total_cmp);
+        (
+            *pivot,
+            right
+                .iter()
+                .copied()
+                .min_by(f64::total_cmp)
+                .unwrap_or(*pivot),
+        )
+    }
+}
+
+/// Pool finite draws in sorted order, retaining their original positions.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "only used for validated internal inputs"
+)]
+pub(super) fn sorted_draws(values: impl Iterator<Item = f64>, count: usize) -> Vec<(usize, f64)> {
+    let mut ordered = Vec::with_capacity(count);
+    ordered.extend(values.enumerate());
+    #[expect(clippy::float_cmp, reason = "exact ties include signed zeros")]
+    ordered.sort_unstable_by(|&(_, left), &(_, right)| {
+        if left < right {
+            std::cmp::Ordering::Less
+        } else if left == right {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    });
+    ordered
+}
+
 /// Shared tie grouping and reconstruction. Callers prove finite values and a
 /// matching count within the rank bound before allocating or transforming.
 #[expect(
@@ -212,24 +260,15 @@ fn checked_rank_count(current: usize, additional: usize) -> Result<usize, Pooled
     clippy::redundant_pub_crate,
     reason = "unchecked rank transform is only for validated internal callers"
 )]
-pub(super) fn rank_transform(
-    values: impl Iterator<Item = f64>,
-    count: usize,
-    transform: impl Fn(f64) -> f64,
-) -> Vec<f64> {
-    let mut ordered = Vec::with_capacity(count);
-    ordered.extend(values.enumerate());
-    ordered.sort_unstable_by(|(_, left), (_, right)| left.total_cmp(right));
+pub(super) fn rank_transform(ordered: &[(usize, f64)], transform: impl Fn(f64) -> f64) -> Vec<f64> {
+    let count = ordered.len();
     let mut ranks = vec![0.0; count];
     let mut start = 0;
-    while start < count {
-        let mut end = start + 1;
-        while end < count && ordered[end].1 == ordered[start].1 {
-            end += 1;
-        }
+    for group in ordered.chunk_by(|a, b| a.1 == b.1) {
+        let end = start + group.len();
         let rank = (count_as_f64(start) + count_as_f64(end) + 1.0) * 0.5;
         let value = transform(rank);
-        for &(index, _) in &ordered[start..end] {
+        for &(index, _) in group {
             ranks[index] = value;
         }
         start = end;
@@ -239,7 +278,21 @@ pub(super) fn rank_transform(
 
 #[cfg(test)]
 mod tests {
-    use super::{PooledRankError, checked_rank_count, max_ranked_samples};
+    use super::{
+        PooledRankError, adjacent_order_statistics, checked_rank_count, max_ranked_samples,
+    };
+
+    #[test]
+    fn adjacent_order_statistics_match_sorted_draws_after_repeated_selection() {
+        let mut draws = [0.0, f64::MAX, -0.0, 1.0, -f64::MAX, 1.0, f64::from_bits(1)];
+        let mut sorted = draws;
+        sorted.sort_by(f64::total_cmp);
+        for index in [3, 0, 6, 2, 5, 4, 1] {
+            let (lower, upper) = adjacent_order_statistics(&mut draws, index);
+            assert_eq!(lower.to_bits(), sorted[index].to_bits());
+            assert_eq!(upper.to_bits(), sorted[(index + 1).min(6)].to_bits());
+        }
+    }
 
     #[test]
     fn rank_limit_fits_the_indexed_workspace() {

@@ -230,7 +230,11 @@ def test_protected_publisher_reproduces_verified_bytes_before_authentication() -
     assert steps[auth - 1]["env"]["RELEASE_TAG"] == "${{ inputs.tag }}"
     assert steps[auth - 1]["run"] == 'research-repo-tools release registry "$RELEASE_TAG" --expect absent'
     assert re.fullmatch(r"rust:[0-9.]+-bookworm@sha256:[0-9a-f]{64}", publish["env"]["UPLOAD_IMAGE"])
-    assert "dst=/source,readonly" in steps[auth + 1]["run"]
+    assert before.index("toolchain run --tool cargo -- rustc --print sysroot") < before.index("docker run")
+    compare = next(step["run"] for step in steps[:auth] if "docker run" in step.get("run", ""))
+    for command in (compare, steps[auth + 1]["run"]):
+        assert "dst=/source,readonly" in command
+        assert 'src=$UPLOAD_SYSROOT,dst=/opt/rust,readonly" --env PATH=/opt/rust/bin:/usr/bin:/bin' in command
     assert 'CARGO_REGISTRY_TOKEN "$UPLOAD_IMAGE" cargo publish --locked --no-verify' in steps[auth + 1]["run"]
     assert "steps.auth.outcome == 'success'" in steps[auth + 2]["if"]
     assert "--require-crate-asset" in steps[auth + 2]["run"]
@@ -249,6 +253,7 @@ def test_upload_image_must_reproduce_the_signed_archive(tmp_path: Path, image_ar
     (tmp_path / "event.json").write_bytes(json.dumps({"inputs": {"transfer": json.dumps({"target": {}})}}).encode())
     # Execute both workflow shells with the two package files standing in for native and container Cargo output.
     fixture = """RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD GITHUB_EVENT_PATH=event.json RELEASE_TAG=v0.5.4 UPLOAD_IMAGE=fixture-image
+    UPLOAD_SYSROOT="$PWD/managed rust"
     if [[ "$OSTYPE" == darwin* ]]; then
         sha256sum() { /usr/bin/shasum -a 256 "$@"; }
         export -f sha256sum

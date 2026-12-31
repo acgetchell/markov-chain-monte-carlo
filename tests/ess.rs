@@ -4,8 +4,9 @@ use std::{error::Error, time::Duration};
 
 use approx::assert_relative_eq;
 use markov_chain_monte_carlo::{
-    DiagnosticTiming, DiagnosticTimingError, EssEstimate, EssEstimator, MeanMcse, MonteCarloError,
-    QuantileMcse, SplitRhatError, TailEss,
+    CombinedRhat, DiagnosticTiming, DiagnosticTimingError, EssEstimate, EssEstimator, MeanMcse,
+    MonteCarloError, MultiChainDiagnostics, PooledRanks, QuantileDiagnostics, QuantileMcse,
+    SplitRhat, SplitRhatError, TailEss,
 };
 use serde_json::Value;
 
@@ -88,6 +89,7 @@ fn pinned_reference_corpus_and_input_immutability() {
         let chains: Vec<Vec<f64>> = serde_json::from_value(case["chains"].clone()).unwrap();
         let before: Vec<_> = chains.iter().flatten().map(|x| x.to_bits()).collect();
         let borrowed: Vec<_> = chains.iter().map(Vec::as_slice).collect();
+        check_shared(&borrowed, &[0.05, 0.5, 0.95]);
         for (metric, estimator) in [
             ("mean_ess", EssEstimator::Mean),
             ("bulk_ess", EssEstimator::Bulk),
@@ -234,6 +236,7 @@ fn quantile_rounds_once_across_the_subnormal_boundary() {
         let upper = f64::from_bits(upper_bits);
         let first = [lower, upper, upper, upper];
         let second = [upper; 4];
+        check_shared(&[&first, &second], &[position / 7.0]);
         let estimate = QuantileMcse::estimate(&[&first, &second], position / 7.0).unwrap();
         assert_eq!(estimate.quantile().to_bits(), expected_bits);
     }
@@ -285,6 +288,21 @@ fn chain_order_and_time_reversal_match_reference_corpus() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mean_ess_keeps_the_positive_even_lag_across_batch_boundaries() {
+    // Four identical ramps of length n have no between-half variance.
+    // Summing the centered integer products gives, for k > 0,
+    // rho[k] = 1 - k*(3*n² - 1 - 2*k²)/(n*(n² - 1)) - 1/(n - 1).
+    // The first negative pair starts at lag 12 or 24 respectively. Each
+    // has a positive even term, included once in the exact times below.
+    for (n, time) in [(35, 13639.0 / 1190.0), (68, 1537.0 / 67.0)] {
+        let chain = (0..n).map(f64::from).collect::<Vec<_>>().repeat(2);
+        let ess = EssEstimate::estimate(&[&chain, &chain], EssEstimator::Mean).unwrap();
+        assert!(!ess.is_regularized());
+        assert_relative_eq!(ess.value(), f64::from(4 * n) / time, epsilon = 1e-12);
     }
 }
 
@@ -741,4 +759,99 @@ fn unresolved_aggregate_variance_and_final_mcse_underflow_are_not_structural_con
         MonteCarloError::NumericalFailure,
         "ESS or MCSE arithmetic is numerically unresolved",
     );
+}
+
+/// The separate calls remain the reference for error identity and all metadata.
+/// Their numerical values are checked against the independent pinned corpus above.
+fn check_shared(chains: &[&[f64]], probabilities: &[f64]) {
+    let report = MultiChainDiagnostics::new(chains).unwrap();
+    assert_eq!(report.split_rhat(), SplitRhat::estimate(chains));
+    assert_eq!(
+        report.combined_rhat(),
+        CombinedRhat::estimate(chains).unwrap()
+    );
+    assert_eq!(
+        report.pooled_ranks(),
+        PooledRanks::from_chains(chains).unwrap()
+    );
+    assert_eq!(
+        report.mean_ess(),
+        EssEstimate::estimate(chains, EssEstimator::Mean)
+    );
+    assert_eq!(
+        report.bulk_ess(),
+        EssEstimate::estimate(chains, EssEstimator::Bulk)
+    );
+    assert_eq!(report.tail_ess(), TailEss::estimate(chains).unwrap());
+    assert_eq!(report.mean_mcse(), MeanMcse::estimate(chains));
+    for &p in probabilities {
+        let result = report.quantile(p);
+        assert_eq!(
+            result.map(QuantileDiagnostics::ess),
+            EssEstimate::estimate(chains, EssEstimator::Quantile(p))
+        );
+        let mcse = result.and_then(QuantileDiagnostics::mcse);
+        let standalone = QuantileMcse::estimate(chains, p);
+        assert_eq!(mcse, standalone);
+        // PartialEq treats the two signs of zero as equal. The quantile and
+        // interval endpoints must preserve the original total ordering too.
+        let bits = |q: QuantileMcse| (q.quantile().to_bits(), q.interval().map(f64::to_bits));
+        assert_eq!(mcse.map(bits), standalone.map(bits));
+    }
+}
+
+#[test]
+fn shared_diagnostics_keep_odd_middles_and_signed_zeros_in_their_respective_pools() {
+    let a = [1.0, 0.0, -0.0, -2.0, 100.0, 1.0, -0.0, 2.0, 0.0];
+    let b = [-0.0, -1.0, 3.0, 0.0, -100.0, -0.0, 2.0, 0.0, -1.0];
+    let c = [4.0, 1.0, 3.0, -2.0, 0.0, 1.0, -0.0, 2.0, 3.0];
+    for n in [8, 9] {
+        check_shared(
+            &[&a[..n], &b[..n], &c[..n]],
+            &[
+                0.01,
+                0.05,
+                0.05_f64.next_up(),
+                0.25,
+                0.5,
+                0.75,
+                0.95_f64.next_down(),
+                0.95,
+                1.0_f64.next_down(),
+            ],
+        );
+    }
+}
+
+#[test]
+fn shared_diagnostics_preserve_successful_components_when_other_estimates_fail() {
+    let binary = [0., 1., 0., 1., 0., 1., 0., 1.];
+    let chains: [&[f64]; 2] = [&binary, &binary];
+    let report = MultiChainDiagnostics::new(&chains).unwrap();
+    let lower = report.quantile(0.05).unwrap();
+    assert_eq!(Ok(lower.ess()), report.tail_ess().lower());
+    assert_eq!(
+        lower.mcse(),
+        Err(MonteCarloError::CollapsedQuantileInterval)
+    );
+    assert_eq!(
+        report.quantile(0.95),
+        Err(MonteCarloError::DegenerateIndicator)
+    );
+    for p in [0., 1., f64::NAN, f64::INFINITY] {
+        assert_eq!(report.quantile(p), Err(MonteCarloError::InvalidProbability));
+    }
+    let mixed: [&[f64]; 2] = [&[1.; 8], &binary];
+    let partial = MultiChainDiagnostics::new(&mixed).unwrap();
+    assert!(partial.bulk_ess().is_ok());
+    assert!(matches!(
+        partial.combined_rhat().rank_normalized(),
+        Err(SplitRhatError::ConstantSplitChain { chain_index: 0, .. })
+    ));
+
+    let tiny = [0., f64::from_bits(1), 0., f64::from_bits(1)];
+    let inputs: [&[f64]; 2] = [&tiny, &tiny];
+    let small = MultiChainDiagnostics::new(&inputs).unwrap();
+    assert!(small.mean_ess().is_ok());
+    assert_eq!(small.mean_mcse(), Err(MonteCarloError::NumericalFailure));
 }

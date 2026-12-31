@@ -4,17 +4,21 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import tarfile
+import tomllib
 import zipfile
 from copy import deepcopy
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import tomli_w
 from research_repo_tools import release_assets, release_interfaces, release_publishing, release_validation
 from research_repo_tools.evidence import deterministic_json
+from research_repo_tools.process import run_git_bytes
 from research_repo_tools.release_assets import GitHubRelease, serialize_release_target
 from research_repo_tools.release_interfaces import load_evidence_policy
 
@@ -24,6 +28,7 @@ if TYPE_CHECKING:
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "acgetchell/markov-chain-monte-carlo"
+RETAINED_V053 = "docs/performance/runs/runs/8b1c72b02458bd215d6eff0f58dfb8720bcd807ac7238e440e9146e3e6c104fa"
 TOOLING_VERSION = version("research-repo-tools")
 COMMIT = "a" * 40
 DIGEST = "sha256:" + "b" * 64
@@ -36,7 +41,28 @@ NATIVE_GATES = tuple((name, steps, 201 + index) for index, (name, steps) in enum
 NATIVE_RUNNERS = {name: list(labels) for name, labels in POLICY.validation.runner_labels}
 assert POLICY.signing_job is not None
 SIGNING_STEPS = POLICY.signing_job[1]
-CARGO_TOOLS = {"cargo": "cargo 1.100.1 (fixture)", "rustc": "rustc 1.100.1 (fixture)"}
+CARGO_TOOLS = {"cargo": "cargo 1.101.0 (fixture)", "rustc": "rustc 1.101.0 (fixture)"}
+
+
+def isolate_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep inherited repository selectors and user configuration out of fixture Git commands."""
+    for name in tuple(os.environ):
+        if name.upper().startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "absent-gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def fixture_git(root: Path, *args: str) -> None:
+    """Mutate only the disposable fixture repository, never the user's checkout."""
+    run_git_bytes(["--no-pager", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=root)
+
+
+def initial_report_configuration() -> bytes:
+    """Start a synthetic archive without the real checkout's indexed release identities."""
+    config = tomllib.loads((REPO_ROOT / "tooling/performance-report.toml").read_text(encoding="utf-8"))
+    del config["retained-measurements"]
+    return tomli_w.dumps(config).encode("utf-8")
 
 
 def install_clean_checkout(patch: pytest.MonkeyPatch, checkout: Path, commit: str) -> None:

@@ -12,7 +12,7 @@ use std::{error::Error, fmt};
 
 use crate::{
     numerics::{CompensatedSum, compensated_sum, count_as_f64, inverse_normal_lower_tail},
-    ranks::{max_ranked_samples, rank_transform},
+    ranks::{adjacent_order_statistics, max_ranked_samples, rank_transform, sorted_draws},
 };
 
 /// Invalid input or an unavailable component of a split R-hat diagnostic.
@@ -96,6 +96,8 @@ pub enum SplitRhatError {
     /// fractional offsets in the normal-score transform exactly representable.
     ///
     /// Rank-based estimators, multi-chain ESS and MCSE share this check.
+    /// [`crate::MultiChainDiagnostics`] also applies the indexed rank limit to
+    /// the original pool, including the middle draws of odd-length chains.
     /// [`SplitRhat::estimate`] does not rank observations.
     #[non_exhaustive]
     TooManyRankedSamples {
@@ -162,6 +164,31 @@ impl fmt::Display for SplitRhatError {
 }
 
 impl Error for SplitRhatError {}
+
+/// Center each equal-length half at its own first sample using the common
+/// scale. Keep both passes in sample order within each half.
+fn half_moments<const WIDTH: usize>(
+    halves: [&[f64]; WIDTH],
+    scaled: impl Fn(f64, f64) -> f64,
+) -> [(f64, f64); WIDTH] {
+    let len = halves[0].len();
+    let n = count_as_f64(len);
+    let mut sums = [CompensatedSum::default(); WIDTH];
+    for i in 0..len {
+        for (half, sum) in halves.iter().zip(&mut sums) {
+            sum.add(scaled(half[i], half[0]));
+        }
+    }
+    let means = sums.map(|sum| sum.total() / n);
+    let mut squares = [CompensatedSum::default(); WIDTH];
+    for i in 0..len {
+        for ((half, mean), sum) in halves.iter().zip(means).zip(&mut squares) {
+            let residual = scaled(half[i], half[0]) - mean;
+            sum.add(residual * residual);
+        }
+    }
+    std::array::from_fn(|i| (means[i], squares[i].total() / (n - 1.0)))
+}
 
 /// Classical split potential scale reduction statistic for one scalar observable.
 ///
@@ -288,12 +315,18 @@ impl SplitRhat {
     /// positions; they do not identify [`crate::ChainId`] values.
     pub fn estimate(chains: &[&[f64]]) -> Result<Self, SplitRhatError> {
         let input = SplitRhatInput::parse(chains)?;
+        Self::from_input(&input)
+    }
+
+    fn from_input(input: &SplitRhatInput<'_>) -> Result<Self, SplitRhatError> {
+        let chains = input.chains;
         let sample_count = input.samples_per_chain;
         let half_length = sample_count / 2;
-        let halves = input
-            .chains
-            .iter()
-            .flat_map(|chain| [&chain[..half_length], &chain[sample_count - half_length..]]);
+        let split = |index: usize| {
+            let chain = input.chains[index];
+            [&chain[..half_length], &chain[sample_count - half_length..]]
+        };
+        let halves = (0..chains.len()).flat_map(split);
         let origin = input.chains[0][0];
         // Use a common factor for every half; separate per-chain scaling would
         // erase between-chain differences and change the diagnostic.
@@ -311,21 +344,35 @@ impl SplitRhat {
                 value - anchor
             }
         };
-        let scale = halves
-            .clone()
-            .flatten()
-            .map(|&value| difference(value, origin).abs())
-            .fold(0.0_f64, f64::max);
+        // Both forms of the anchored difference are monotone in the draw.
+        let scale = difference(minimum, origin)
+            .abs()
+            .max(difference(maximum, origin).abs());
+        if scale == 0.0 {
+            return Err(SplitRhatError::ConstantSplitChain {
+                chain_index: 0,
+                half: 0,
+            });
+        }
         let n = count_as_f64(half_length);
-        // Revisit borrowed halves for the between-chain sum. Even when the
-        // chain references fit, two pairs of f64 per chain may exceed isize::MAX.
-        let centered_mean = |half: &[f64]| {
-            let anchor = half[0];
-            compensated_sum(half.iter().map(|&x| difference(x, anchor) / scale)) / n
-        };
+        // Cache up to 64 split means on the stack. Recompute any remaining
+        // means in the between-chain pass to preserve constant auxiliary space.
+        let mut cached = [0.0; 64];
+        let scaled = |x, anchor| difference(x, anchor) / scale;
         let mut means = CompensatedSum::default();
         let mut variances = CompensatedSum::default();
-        for (index, half) in halves.clone().enumerate() {
+        // Advance independent Kahan sums together, but consume their results
+        // in chain and half order so the first failing half is unchanged.
+        let pairs = chains.len() / 2;
+        let paired = (0..pairs).flat_map(|pair| {
+            let [first_left, first_right] = split(pair * 2);
+            let [second_left, second_right] = split(pair * 2 + 1);
+            half_moments([first_left, first_right, second_left, second_right], scaled)
+        });
+        let last = (2 * pairs..chains.len()).flat_map(|i| half_moments(split(i), scaled));
+        for (index, (half, (mean_delta, variance))) in
+            halves.clone().zip(paired.chain(last)).enumerate()
+        {
             let anchor = half[0];
             #[expect(
                 clippy::float_cmp,
@@ -338,24 +385,27 @@ impl SplitRhat {
                     half: index % 2,
                 });
             }
-            let mean_delta = centered_mean(half);
-            let variance = compensated_sum(half.iter().map(|&value| {
-                let residual = difference(value, anchor) / scale - mean_delta;
-                residual * residual
-            })) / (n - 1.0);
             if !variance.is_finite() || variance <= 0.0 {
                 return Err(SplitRhatError::UnresolvedVariance {
                     chain_index: index / 2,
                     half: index % 2,
                 });
             }
-            means.add(difference(anchor, origin) / scale + mean_delta);
+            let mean = scaled(anchor, origin) + mean_delta;
+            if let Some(slot) = cached.get_mut(index) {
+                *slot = mean;
+            }
+            means.add(mean);
             variances.add(variance);
         }
         let m = 2.0 * count_as_f64(input.chains.len());
         let mean = means.total() / m;
-        let between_over_n = compensated_sum(halves.map(|half| {
-            let half_mean = difference(half[0], origin) / scale + centered_mean(half);
+        let between_over_n = compensated_sum(halves.enumerate().map(|(index, half)| {
+            let half_mean = cached.get(index).copied().unwrap_or_else(|| {
+                let anchor = half[0];
+                scaled(anchor, origin)
+                    + compensated_sum(half.iter().map(|&x| scaled(x, anchor))) / n
+            });
             (half_mean - mean).powi(2)
         })) / (m - 1.0);
         let within = variances.total() / m;
@@ -619,7 +669,7 @@ impl FoldedRankNormalizedSplitRhat {
     /// ));
     /// ```
     pub fn estimate(chains: &[&[f64]]) -> Result<Self, SplitRhatError> {
-        SplitRhatInput::parse(chains)?.ranked()?.folded()
+        SplitRhatInput::parse(chains)?.ranked()?.folded(None)
     }
 
     /// Positive finite dimensionless folded component, without clipping values below one.
@@ -740,12 +790,51 @@ impl CombinedRhat {
     /// ```
     pub fn estimate(chains: &[&[f64]]) -> Result<Self, SplitRhatError> {
         let input = SplitRhatInput::parse(chains)?.ranked()?;
+        let ordered = input.ordered_retained(std::convert::identity);
+        let rank_normalized = input.summarize(&input.scores(&ordered));
         Ok(Self {
-            rank_normalized: input.rank_normalized(),
-            folded: input.folded(),
+            rank_normalized,
+            folded: input.folded(Some(ordered)),
             chain_count: chains.len(),
             samples_per_chain: input.input.samples_per_chain,
         })
+    }
+
+    /// Build both components from the original indexed order and return
+    /// the retained normal scores in chain order for bulk ESS.
+    pub(super) fn with_scores(
+        input: &RankedRhatInput<'_>,
+        originals: &[(usize, f64)],
+    ) -> (Self, Vec<f64>) {
+        let mut ordered = originals.to_vec();
+        let n = input.samples_per_chain();
+        if !n.is_multiple_of(2) {
+            // Omit each middle observation before ranking, then map its
+            // neighbors to the compact split-chain storage used by ESS.
+            ordered.retain_mut(|(index, _)| {
+                let offset = *index % n;
+                let chain = *index / n;
+                if offset == n / 2 {
+                    return false;
+                }
+                *index -= chain + usize::from(offset > n / 2);
+                true
+            });
+        }
+        let scores = input.scores(&ordered);
+        let mid = originals.len() / 2;
+        let median = if originals.len().is_multiple_of(2) {
+            originals[mid - 1].1.midpoint(originals[mid].1)
+        } else {
+            originals[mid].1
+        };
+        let report = Self {
+            rank_normalized: input.summarize(&scores),
+            folded: input.folded_at(median, Some(ordered)),
+            chain_count: input.chains().len(),
+            samples_per_chain: n,
+        };
+        (report, scores)
     }
 
     /// Maximum of both successful components; `None` if either is unavailable.
@@ -858,9 +947,48 @@ impl RankedRhatInput<'_> {
         self.retained_count
     }
 
+    /// Plot ranks need an index and exact ranks for every original draw.
+    pub(super) fn ordered_originals(&self) -> Result<Vec<(usize, f64)>, SplitRhatError> {
+        let count = self.samples_per_chain() * self.chains().len();
+        if count > max_ranked_samples() {
+            return Err(SplitRhatError::TooManyRankedSamples {
+                chain_count: self.chains().len(),
+                samples_per_split_chain: self.samples_per_chain() / 2,
+                max_retained_samples: max_ranked_samples(),
+            });
+        }
+        let mut sorted = Vec::with_capacity(count);
+        sorted.extend(
+            self.chains()
+                .iter()
+                .flat_map(|chain| chain.iter().copied())
+                .enumerate(),
+        );
+        // Preserve signed-zero order for MCSE endpoints. Rank grouping
+        // still treats the two zeros as ties after sorting.
+        sorted.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        Ok(sorted)
+    }
+
+    pub(super) fn classical(&self) -> Result<SplitRhat, SplitRhatError> {
+        SplitRhat::from_input(&self.input)
+    }
+
+    /// Unsplit order statistics include any middle draws omitted by splitting.
+    pub(super) fn original_draws(&self) -> Vec<f64> {
+        let mut values = Vec::with_capacity(self.samples_per_chain() * self.chains().len());
+        for chain in self.chains() {
+            values.extend_from_slice(chain);
+        }
+        values
+    }
+
     /// Estimate from accepted input without reparsing the original observations.
     fn rank_normalized(&self) -> Result<RankNormalizedSplitRhat, SplitRhatError> {
-        let scores = self.normal_scores();
+        self.summarize(&self.normal_scores())
+    }
+
+    fn summarize(&self, scores: &[f64]) -> Result<RankNormalizedSplitRhat, SplitRhatError> {
         let retained_per_chain = 2 * (self.input.samples_per_chain / 2);
         let ranked_chains: Vec<_> = scores.chunks_exact(retained_per_chain).collect();
         let mut summary = SplitRhat::estimate(&ranked_chains)?;
@@ -876,61 +1004,86 @@ impl RankedRhatInput<'_> {
     /// the round-trip checks reject lost subnormal bits before ranking can hide them.
     /// Reusing rank normalization preserves its tie rules, original half indices,
     /// and unavailable-variance policy for the folded component.
+    fn folded(
+        &self,
+        ordered: Option<Vec<(usize, f64)>>,
+    ) -> Result<FoldedRankNormalizedSplitRhat, SplitRhatError> {
+        let count = self.input.samples_per_chain * self.input.chains.len();
+        let median = if let Some(sorted) = &ordered
+            && count == self.retained_count
+        {
+            sorted[count / 2 - 1].1.midpoint(sorted[count / 2].1)
+        } else {
+            let mut pooled = self.original_draws();
+            let mid = count / 2;
+            if count.is_multiple_of(2) {
+                let (a, b) = adjacent_order_statistics(&mut pooled, mid - 1);
+                a.midpoint(b)
+            } else {
+                *pooled.select_nth_unstable_by(mid, f64::total_cmp).1
+            }
+        };
+        self.folded_at(median, ordered)
+    }
+
     #[expect(
         clippy::float_cmp,
         reason = "detect exact loss of subnormal bits during halving"
     )]
-    fn folded(&self) -> Result<FoldedRankNormalizedSplitRhat, SplitRhatError> {
-        let mut pooled: Vec<_> = self
+    fn folded_at(
+        &self,
+        median: f64,
+        ordered: Option<Vec<(usize, f64)>>,
+    ) -> Result<FoldedRankNormalizedSplitRhat, SplitRhatError> {
+        let draws = self
             .input
             .chains
             .iter()
-            .flat_map(|chain| chain.iter().copied())
-            .collect();
-        pooled.sort_unstable_by(f64::total_cmp);
-        let middle = pooled.len() / 2;
-        let median = if pooled.len().is_multiple_of(2) {
-            pooled[middle - 1].midpoint(pooled[middle])
-        } else {
-            pooled[middle]
-        };
-        let halve =
-            !(pooled[0] - median).is_finite() || !(pooled[pooled.len() - 1] - median).is_finite();
+            .flat_map(|chain| chain.iter().copied());
+        let halve = draws.clone().any(|x| !(x - median).is_finite());
         if halve
             && (median * 0.5 * 2.0 != median
-                || pooled.iter().any(|&value| value * 0.5 * 2.0 != value))
+                || draws.clone().any(|value| value * 0.5 * 2.0 != value))
         {
             return Err(SplitRhatError::UnresolvedFolding);
         }
-        // Reuse the median workspace, restoring original chain order for ranking.
-        pooled.clear();
-        pooled.extend(
-            self.input
-                .chains
-                .iter()
-                .flat_map(|chain| chain.iter())
-                .map(|&value| {
-                    if halve {
-                        value.mul_add(0.5, -(median * 0.5)).abs()
-                    } else {
-                        (value - median).abs()
-                    }
-                }),
+        let fold = |value: f64| {
+            if halve {
+                value.mul_add(0.5, -(median * 0.5)).abs()
+            } else {
+                (value - median).abs()
+            }
+        };
+        let folded = ordered.map_or_else(
+            || self.ordered_retained(fold),
+            |mut sorted| {
+                // Absolute deviations decrease up to the median and increase
+                // after it. Reverse the lower run so the adaptive stable sort
+                // can merge the two runs, retaining indices for reconstruction.
+                let mid = sorted.partition_point(|&(_, x)| x < median);
+                for (_, x) in &mut sorted {
+                    *x = fold(*x);
+                }
+                sorted[..mid].reverse();
+                sorted.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+                sorted
+            },
         );
-        let folded = pooled;
-        // Parsed equal lengths preserve original chain boundaries in the flat buffer.
-        let borrowed: Vec<_> = folded.chunks_exact(self.input.samples_per_chain).collect();
         Ok(FoldedRankNormalizedSplitRhat {
-            summary: RankNormalizedSplitRhat::estimate(&borrowed)?,
+            summary: self.summarize(&self.scores(&folded))?,
         })
     }
+
     /// Rank only retained draws, then scatter scores back into original
     /// chain/first-half/last-half order. No raw-value arithmetic is needed.
     pub(super) fn normal_scores(&self) -> Vec<f64> {
+        self.scores(&self.ordered_retained(std::convert::identity))
+    }
+
+    fn ordered_retained(&self, transform: impl Fn(f64) -> f64) -> Vec<(usize, f64)> {
         let half_length = self.input.samples_per_chain / 2;
         let count = self.retained_count;
-        let total = count_as_f64(count);
-        rank_transform(
+        sorted_draws(
             self.input
                 .chains
                 .iter()
@@ -939,15 +1092,35 @@ impl RankedRhatInput<'_> {
                         .iter()
                         .chain(&chain[self.input.samples_per_chain - half_length..])
                 })
-                .copied(),
+                .copied()
+                .map(transform),
             count,
-            |rank| {
-                let lower = rank - 0.375;
-                let upper = total - rank + 0.625;
-                let score = inverse_normal_lower_tail(lower.min(upper) / (total + 0.25));
-                if lower <= upper { score } else { -score }
-            },
         )
+    }
+
+    fn scores(&self, ordered: &[(usize, f64)]) -> Vec<f64> {
+        let count = self.retained_count;
+        let total = count_as_f64(count);
+        // The retained count is even. Without ties, the ranks i+1 and
+        // count-i have identical reflected numerators i+5/8, exact under
+        // the rank bound. One lower-tail evaluation therefore serves both.
+        #[expect(clippy::float_cmp, reason = "exact ties include signed zero")]
+        if ordered.array_windows().all(|[a, b]| a.1 != b.1) {
+            let mut scores = vec![0.0; count];
+            let (lower, upper) = ordered.split_at(count / 2);
+            for (i, (a, b)) in lower.iter().zip(upper.iter().rev()).enumerate() {
+                let score = inverse_normal_lower_tail((count_as_f64(i) + 0.625) / (total + 0.25));
+                scores[a.0] = score;
+                scores[b.0] = -score;
+            }
+            return scores;
+        }
+        rank_transform(ordered, |rank| {
+            let lower = rank - 0.375;
+            let upper = total - rank + 0.625;
+            let score = inverse_normal_lower_tail(lower.min(upper) / (total + 0.25));
+            if lower <= upper { score } else { -score }
+        })
     }
 }
 
@@ -1027,6 +1200,31 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::{SplitRhatError, SplitRhatInput};
+    use crate::numerics::{count_as_f64, inverse_normal_lower_tail};
+
+    #[test]
+    fn reflected_scores_match_individual_tail_evaluations_bit_for_bit() {
+        // Interleaved ranks exercise both tails, the central region and scatter
+        // back to chain order. The scalar formula evaluates each rank separately.
+        let even: Vec<_> = (0..512).step_by(2).map(f64::from).collect();
+        let odd: Vec<_> = (1..512).step_by(2).map(f64::from).collect();
+        let chains = [even.as_slice(), odd.as_slice()];
+        let scores = SplitRhatInput::parse(&chains)
+            .unwrap()
+            .ranked()
+            .unwrap()
+            .normal_scores();
+        let total = count_as_f64(scores.len());
+        assert_eq!(scores.len(), 512);
+        for (value, score) in even.iter().chain(&odd).zip(scores) {
+            let rank = value + 1.0;
+            let lower = rank - 0.375;
+            let upper = total - rank + 0.625;
+            let tail = inverse_normal_lower_tail(lower.min(upper) / (total + 0.25));
+            let expected = if lower <= upper { tail } else { -tail };
+            assert_eq!(score.to_bits(), expected.to_bits(), "rank {rank}");
+        }
+    }
 
     #[test]
     fn rank_count_overflow_precedes_sample_access() {

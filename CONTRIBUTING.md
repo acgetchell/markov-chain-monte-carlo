@@ -93,7 +93,7 @@ Windows needs Git for Windows' `bin` directory, containing `bash.exe` and `sh.ex
 
 ### Declarations and installation
 
-The published `research-repo-tools==0.3.7` package owns setup and checked execution. It installs the declared Python, Rust 1.100.1 components/targets, and Cargo
+The published `research-repo-tools==0.3.8` package owns setup and checked execution. It installs the declared Python, Rust 1.101.0 components/targets, and Cargo
 tools in isolated managed locations. It supplies Just through its pinned `rust-just` dependency, installs a persistent user command with uv, and configures
 shell PATH. Open a new terminal if setup reports a PATH change.
 
@@ -109,7 +109,7 @@ before tagging. See [the release procedure](docs/RELEASING.md).
 | --- | --- |
 | uv | `[tool.uv].required-version` in `pyproject.toml` |
 | Python | Installed shared baseline; `.python-version` and `project.requires-python` are checked mirrors |
-| Rust compiler and crate MSRV | RRT's Rust channel, mirrored in `rust-toolchain.toml` and `Cargo.toml` |
+| Rust compiler and crate MSRV | RRT's Rust channel, mirrored in `rust-toolchain.toml`, both Cargo manifests and `clippy.toml` |
 | Rust components and targets, including coverage tools | `rust-toolchain.toml` |
 | Cargo tools | `[tool.research-repo-tools.toolchain.cargo]` in `pyproject.toml` |
 | Release binaries (dprint, rumdl, Gitleaks, OSV-Scanner) | `[tool.research-repo-tools.toolchain.binaries]` in `pyproject.toml` |
@@ -119,10 +119,10 @@ After initial setup, run `just setup` again when declarations change, or `just t
 Managed Rust/Cargo installations live under `~/.cache/research-repo-tools`; set an absolute `RESEARCH_REPO_TOOLS_HOME` to choose another location. Prefer a
 short path on Windows. Normal recipes select the checked tool paths through `toolchain run`.
 
-To adopt a newer published shared package and its Python baseline, run `just shared-python-plan VERSION`, review the preview, then run
-`just shared-python-update VERSION`. These commands run outside the old environment. Review the dev, notebook and tooling pins, Python mirrors, Rust channel
-and MSRV in the preview. The apply step also refreshes the lockfile, environment and notebook kernel. Align `dependency-sources.toml` with the exact pin.
-See [the adoption checklist](docs/dev/DEVELOPING.md#adopt-a-shared-tooling-release) for the isolated runners and Dependabot workflow.
+For an exact RRT upgrade, align Clippy's MSRV with the selected compiler and run `just shared-python-plan VERSION`. Review both Cargo minimums,
+the Python and Rust toolchains, the isolated signer and the reusable Dependabot workflow. Run `just shared-python-update VERSION PLAN_ID`
+with the ID from that preview, then align `dependency-sources.toml` with the exact pin. See the
+[adoption checklist](docs/dev/DEVELOPING.md#adopt-a-shared-tooling-release) for automatic selection and verification.
 
 The Python 3.15 dev group requests RRT's `semgrep` extra. The root `pyproject.toml` requires a native wheel and `uv.lock` selects the exact scanner.
 Use `just semgrep-validate` after editing rules. `just update-python-dependencies`, security scans and Dependabot use the shared lockfile. RRT handles
@@ -185,7 +185,8 @@ just examples        # Run all examples
 just bench           # Run Criterion benchmarks
 just bench-compile   # Compile benchmarks without measuring
 just changelog      # Regenerate CHANGELOG.md from git history
-just clean           # Clean build artifacts
+just clean --dry-run # Preview RRT cleanup. Omit --dry-run to apply and prune the shared uv cache
+just clean-build     # Remove Cargo build artifacts
 ```
 
 `just update` first upgrades uv through its installation owner (supported standalone or Homebrew installations) and reconciles its exact pin. It then upgrades
@@ -244,7 +245,7 @@ scope and follow-up guidance. The default base must match the live remote; a sta
 ### Rust Code Style
 
 - **Edition**: Rust 2024
-- **MSRV**: 1.100.1 (pinned in `rust-toolchain.toml`)
+- **MSRV**: 1.101.0 (pinned in `rust-toolchain.toml`)
 - **Formatting**: `cargo fmt --all` (configured in `rustfmt.toml`)
 - **Linting**: strict clippy with warnings as errors
 

@@ -427,6 +427,7 @@ impl Trace {
     ///
     /// Returns [`TraceError::ObservableCountMismatch`] if the row does not
     /// match this trace's observable columns. On error, this trace is unchanged.
+    #[inline]
     pub fn push(&mut self, record: TraceRecord) -> Result<(), TraceError> {
         let actual = record.observable_values.len();
         let expected = self.observable_names.len();

@@ -45,7 +45,7 @@ from research_repo_tools.scheduled_runs import parse_scheduled_run
 from research_repo_tools.suite_measurement import SuiteMeasurementPlan
 from research_repo_tools.suite_runs import parse_suite_run
 
-from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, install_transfer
+from tests.tooling.support_evidence import CARGO_TOOLS, EvidenceProvider, fixture_git as git, initial_report_configuration, install_transfer, isolate_git
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -53,11 +53,6 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "acgetchell/markov-chain-monte-carlo"
 SETTINGS = "tooling/performance-release.toml"
-
-
-def git(root: Path, *args: str) -> None:
-    """Mutate only the disposable fixture repository, never the user's checkout."""
-    run_git_bytes(["--no-pager", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=root)
 
 
 def commit(root: Path) -> str:
@@ -69,8 +64,7 @@ def commit(root: Path) -> str:
 
 def configure_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate the fixture's home and exclude the user's global and system Git settings."""
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "absent-gitconfig"))
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    isolate_git(tmp_path, monkeypatch)
     monkeypatch.delenv("RRT_RELEASE_ACQUISITION", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path / "fixture-home"))
 
@@ -82,7 +76,6 @@ def fixture_checkout(tmp_path: Path) -> Path:
     for name in (
         "tooling/performance-release.toml",
         "tooling/measurement-release-signal.toml",
-        "tooling/performance-report.toml",
         "tooling/performance-publication.toml",
         "tooling/performance-release-interpretation.md",
         "tooling/release-evidence.toml",
@@ -93,6 +86,7 @@ def fixture_checkout(tmp_path: Path) -> Path:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((ROOT / name).read_bytes())
+    (root / "tooling/performance-report.toml").write_bytes(initial_report_configuration())
     (root / "src").mkdir()
     (root / "src/lib.rs").write_bytes(b"pub fn fixture() -> u8 { 1 }\n")
     (root / "Cargo.lock").write_bytes(b'version = 4\n[[package]]\nname = "criterion"\nversion = "0.8.2"\n')
@@ -237,7 +231,7 @@ def configure_series(root: Path, *, initial: bool) -> None:
     (root / name).write_bytes(tomli_w.dumps(plan).encode())
     (directory / "performance-publication.toml").write_bytes(tomli_w.dumps(publication).encode())
     for filename in ("performance-release.toml", "performance-report.toml"):
-        config = tomllib.loads((ROOT / "tooling" / filename).read_text(encoding="utf-8"))
+        config = tomllib.loads((directory / filename).read_text(encoding="utf-8"))
         config["measurement"] = name
         if filename == "performance-release.toml":
             config["order"] = "version"

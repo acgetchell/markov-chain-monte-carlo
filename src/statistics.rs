@@ -6,7 +6,7 @@ use std::{error::Error, fmt};
 
 use crate::{
     TryAccumulator,
-    numerics::{count_as_f64, sum_with_roundoff},
+    numerics::{count_as_f64, finite_sum_with_roundoff},
 };
 
 /// Errors from fallible statistical accumulation.
@@ -67,6 +67,7 @@ struct FiniteSample(f64);
 
 impl FiniteSample {
     /// Parse a raw measurement into a finite sample.
+    #[inline]
     const fn new(sample: f64) -> Result<Self, StatisticsError> {
         if sample.is_nan() {
             cold_path();
@@ -79,6 +80,15 @@ impl FiniteSample {
         Ok(Self(sample))
     }
 
+    /// Whether binning must propagate a constant without forming block sums.
+    fn constant_only(self) -> bool {
+        // Above 2^576 even one ulp of variation would overflow the raw
+        // variance accumulator. The raw level checks this first. Propagate
+        // such constant samples directly, including f64::MAX. Otherwise
+        // even 2^64 terms fit in the unscaled sums and integer products.
+        self.0.abs() > f64::from_bits((1023 + 576) << 52)
+    }
+
     /// Return the validated raw measurement for floating-point arithmetic.
     const fn into_inner(self) -> f64 {
         self.0
@@ -89,6 +99,7 @@ impl FiniteSample {
 ///
 /// This separates bad input samples from arithmetic overflow or invalid
 /// accumulator state, which makes streaming errors more useful to debug.
+#[inline]
 const fn check_stats(stats: &OnlineStats) -> Result<(), StatisticsError> {
     if stats.mean.is_nan() {
         cold_path();
@@ -215,6 +226,7 @@ impl OnlineStats {
     ///
     /// Public callers reach this only through [`Self::try_push`], which stages
     /// the mutation and rejects non-finite arithmetic before committing it.
+    #[inline]
     fn push_sample(&mut self, sample: FiniteSample) -> Result<(), StatisticsError> {
         self.count = self
             .count
@@ -240,7 +252,9 @@ impl OnlineStats {
         };
         let delta = (sample - self.mean) - self.mean_roundoff;
         let increment = delta / count_as_f64(self.count) + self.mean_roundoff;
-        (self.mean, self.mean_roundoff) = sum_with_roundoff(self.mean, increment);
+        // A nonfinite mean invalidates the staged update in check_stats,
+        // regardless of its residual or the resulting variance.
+        (self.mean, self.mean_roundoff) = finite_sum_with_roundoff(self.mean, increment);
         let delta_after = (sample - self.mean) - self.mean_roundoff;
         self.accumulate_deviations(delta, delta_after);
         Ok(())
@@ -306,6 +320,7 @@ impl OnlineStats {
     /// [`StatisticsError::InfiniteVarianceAccumulator`] if Welford's update
     /// produces non-finite accumulator state. Returns [`StatisticsError::CountOverflow`]
     /// if the sample count cannot represent another observation.
+    #[inline]
     pub fn try_push(&mut self, sample: f64) -> Result<(), StatisticsError> {
         let sample = FiniteSample::new(sample)?;
         let mut next = *self;
@@ -516,6 +531,7 @@ impl Default for OnlineStats {
 impl TryAccumulator<f64> for OnlineStats {
     type Error = StatisticsError;
 
+    #[inline]
     fn try_push(&mut self, sample: f64) -> Result<(), Self::Error> {
         Self::try_push(self, sample)
     }
@@ -633,6 +649,17 @@ struct BlockSum {
 }
 
 impl BlockSum {
+    fn single(high: f64) -> Self {
+        Self {
+            high,
+            ..Self::default()
+        }
+    }
+
+    fn is_single(&self) -> bool {
+        self.low == 0.0 && self.tail.is_empty()
+    }
+
     fn terms(&self) -> impl Iterator<Item = f64> + '_ {
         self.tail.iter().copied().chain([self.low, self.high])
     }
@@ -643,15 +670,20 @@ impl BlockSum {
         if value == 0.0 {
             return;
         }
+        // With no smaller terms there is only one addition to perform.
+        if self.is_single() {
+            (self.high, self.low) = finite_sum_with_roundoff(value, self.high);
+            return;
+        }
         self.tail.retain_mut(|term| {
-            (value, *term) = sum_with_roundoff(value, *term);
+            (value, *term) = finite_sum_with_roundoff(value, *term);
             *term != 0.0
         });
-        let (carry, error) = sum_with_roundoff(value, self.low);
+        let (carry, error) = finite_sum_with_roundoff(value, self.low);
         if error != 0.0 {
             self.tail.push(error);
         }
-        (self.high, self.low) = sum_with_roundoff(carry, self.high);
+        (self.high, self.low) = finite_sum_with_roundoff(carry, self.high);
         if self.high == 0.0 {
             self.high = self.tail.pop().unwrap_or_default();
         }
@@ -661,17 +693,31 @@ impl BlockSum {
     }
 
     fn merge(&mut self, other: &Self) {
+        if other.is_single() {
+            self.add(other.high);
+            return;
+        }
         for term in other.terms() {
             self.add(term);
         }
     }
 
-    /// Return n times this block's sum minus the sum of the n earlier
-    /// blocks. Each count chunk is exactly representable as binary64.
-    fn difference(&self, n: usize, total: &Self) -> f64 {
-        let mut diff = Self::default();
+    /// Multiply by an integer without losing the product's rounding error.
+    fn scaled_by_count(&self, n: usize) -> Self {
         // Split counts before conversion so counts above 2^53 also work.
         let upper = n & !0x03ff_ffff;
+        if upper == 0 && self.is_single() {
+            // One exact count chunk and one term fit in the inline expansion.
+            let factor = count_as_f64(n);
+            let high = self.high * factor;
+            let low = self.high.mul_add(factor, -high);
+            return Self {
+                high,
+                low,
+                tail: Vec::new(),
+            };
+        }
+        let mut result = Self::default();
         for count in [n - upper, upper] {
             if count == 0 {
                 continue;
@@ -679,9 +725,18 @@ impl BlockSum {
             let factor = count_as_f64(count);
             for term in self.terms() {
                 let product = term * factor;
-                diff.add(term.mul_add(factor, -product));
-                diff.add(product);
+                result.add(term.mul_add(factor, -product));
+                result.add(product);
             }
+        }
+        result
+    }
+
+    /// Return n times this block's sum minus the sum of the n earlier blocks.
+    fn difference(&self, n: usize, total: &Self) -> f64 {
+        let mut diff = self.scaled_by_count(n);
+        if diff.is_single() && total.is_single() {
+            return diff.high - total.high;
         }
         for term in total.terms() {
             diff.add(-term);
@@ -765,12 +820,8 @@ impl BinningLevel {
         block: BlockSum,
         sample: FiniteSample,
     ) -> Result<Option<BlockSum>, StatisticsError> {
-        // Above 2^576 even one ulp of variation would overflow the raw
-        // variance accumulator. The raw level checks this first. Propagate
-        // such constant samples directly, including f64::MAX. Otherwise
-        // even 2^64 terms fit in the unscaled sums and integer products.
-        let constant_only = sample.into_inner().abs() > f64::from_bits((1023 + 576) << 52);
-        if self.block_size == 1 || constant_only {
+        let constant_only = sample.constant_only();
+        if constant_only {
             self.stats.push_sample(sample)?;
         } else {
             self.record_block(&block)?;
@@ -909,16 +960,36 @@ impl BinningAnalysis {
             .count
             .checked_add(1)
             .ok_or(StatisticsError::CountOverflow)?;
-        self.stage_push(sample)?;
 
-        self.count = next_count;
-        for (level_index, level) in self.staged_levels.drain(..).enumerate() {
-            if level_index == self.levels.len() {
-                self.levels.push(level);
-            } else {
-                self.levels[level_index] = level;
+        // The raw level never needs an expansion for a pending sample.
+        // Stage just its statistics locally until any coarser updates succeed.
+        let raw = self.levels.first();
+        let mut stats = raw.map_or_else(OnlineStats::new, |level| level.stats);
+        stats.push_sample(sample)?;
+        check_stats(&stats)?;
+
+        if let Some(previous) = raw.and_then(|level| level.pending.as_ref()) {
+            let mut pair = BlockSum::single(previous.high);
+            if !sample.constant_only() {
+                pair.add(sample.into_inner());
             }
+            self.stage_push(sample, pair)?;
+            for (level_index, level) in (1..).zip(self.staged_levels.drain(..)) {
+                if level_index == self.levels.len() {
+                    self.levels.push(level);
+                } else {
+                    self.levels[level_index] = level;
+                }
+            }
+            self.levels[0].pending = None;
+        } else {
+            if self.levels.is_empty() {
+                self.levels.push(BinningLevel::new(1));
+            }
+            self.levels[0].pending = Some(BlockSum::single(sample.into_inner()));
         }
+        self.levels[0].stats = stats;
+        self.count = next_count;
         Ok(())
     }
 
@@ -1101,33 +1172,32 @@ impl BinningAnalysis {
         self.levels.iter().filter_map(BinningLevel::estimate)
     }
 
-    /// Stage the exact levels changed by a fallible push.
+    /// Stage only the coarser levels reached by a completed pair.
     ///
     /// A single sample only touches a prefix of the binning hierarchy.  Staging
     /// that prefix keeps `try_push` failure-atomic without cloning untouched
     /// coarser levels.
-    fn stage_push(&mut self, sample: FiniteSample) -> Result<(), StatisticsError> {
+    fn stage_push(
+        &mut self,
+        sample: FiniteSample,
+        mut block: BlockSum,
+    ) -> Result<(), StatisticsError> {
         self.staged_levels.clear();
-        let mut level_index = 0;
-        let mut block = BlockSum {
-            high: sample.into_inner(),
-            ..BlockSum::default()
-        };
-
+        let mut level_index = 1;
         loop {
-            let mut level = self
+            let level = self
                 .levels
                 .get(level_index)
                 .cloned()
                 .unwrap_or_else(|| self.new_staged_level());
-            let next_block = match level.push_block(block, sample) {
+            let staged = self.staged_levels.push_mut(level);
+            let next_block = match staged.push_block(block, sample) {
                 Ok(next_block_mean) => next_block_mean,
                 Err(err) => {
                     self.staged_levels.clear();
                     return Err(err);
                 }
             };
-            self.staged_levels.push(level);
 
             if let Some(sum) = next_block {
                 block = sum;
@@ -1142,13 +1212,12 @@ impl BinningAnalysis {
 
     /// Create a lazily allocated level without mutating the visible hierarchy.
     ///
-    /// Each level combines pairs from the preceding level. Level zero
-    /// starts with individual samples.
+    /// The first staged level receives pairs of individual samples.
     fn new_staged_level(&self) -> BinningLevel {
         let block_size = self
             .staged_levels
             .last()
-            .map_or(1, |previous| previous.block_size.saturating_mul(2));
+            .map_or(2, |previous| previous.block_size.saturating_mul(2));
 
         BinningLevel::new(block_size)
     }
@@ -1242,6 +1311,24 @@ mod tests {
         assert_eq!(bins.try_push(4.0), Err(StatisticsError::CountOverflow));
         assert_eq!(bins, before);
         assert_eq!(bins.staged_levels, []);
+    }
+
+    #[test]
+    fn failed_coarser_level_preserves_pending_samples_for_retry() {
+        // The eighth draw finishes a pair and two larger blocks. Fail
+        // after staging the pair, before any of the levels can commit.
+        let mut bins = BinningAnalysis::try_from_iter((1..=7).map(f64::from)).unwrap();
+        let mut reference = bins.clone();
+        bins.levels[2].stats.count = usize::MAX;
+        let before = bins.clone();
+        assert_eq!(bins.try_push(8.0), Err(StatisticsError::CountOverflow));
+        assert_eq!(bins, before);
+        assert_eq!(bins.staged_levels, []);
+
+        bins.levels[2].stats.count = reference.levels[2].stats.count;
+        bins.try_push(8.0).unwrap();
+        reference.try_push(8.0).unwrap();
+        assert_eq!(bins, reference);
     }
 
     #[test]
@@ -1536,6 +1623,24 @@ mod tests {
         };
         let difference = block.difference((1_usize << 53) + 1, &total);
         assert_eq!(difference.to_bits(), 1.0_f64.to_bits());
+    }
+
+    #[test]
+    fn block_difference_keeps_the_product_residue_across_the_count_split() {
+        let block = BlockSum {
+            high: 1.0_f64.next_up(),
+            ..BlockSum::default()
+        };
+        // The exact product n * (1 + EPSILON) differs from the rounded
+        // total n + 2^-26 by one EPSILON in both cases, with opposite signs.
+        let split = 1_usize << 26;
+        for (n, expected) in [(split - 1, -f64::EPSILON), (split + 1, f64::EPSILON)] {
+            let total = BlockSum {
+                high: count_as_f64(n) + 2.0_f64.powi(-26),
+                ..BlockSum::default()
+            };
+            assert_eq!(block.difference(n, &total).to_bits(), expected.to_bits());
+        }
     }
 
     #[test]
