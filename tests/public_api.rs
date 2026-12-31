@@ -335,11 +335,11 @@ fn combined_diagnostic_survives_borrowed_input_buffers() {
 fn precision_diagnostics_share_public_paths_and_outlive_borrowed_storage() {
     use markov_chain_monte_carlo::{
         DiagnosticTiming, DiagnosticTimingError, EssEstimate, EssEstimator, MeanMcse,
-        MonteCarloError, QuantileMcse, TailEss,
+        MonteCarloError, MultiChainDiagnostics, QuantileDiagnostics, QuantileMcse, TailEss,
     };
     use std::time::Duration;
 
-    let (mean, bulk, quantile, tail, mean_error, quantile_error) = {
+    let (mean, bulk, quantile, tail, mean_error, quantile_error, median) = {
         let a = vec![0., 1., 3., 2., 1., 0., 2., 3.];
         let b = vec![2., 0., 1., 3., 0., 2., 3., 1.];
         let chains: [&[f64]; 2] = [&a, &b];
@@ -350,7 +350,18 @@ fn precision_diagnostics_share_public_paths_and_outlive_borrowed_storage() {
         let tail: TailEss = prelude::TailEss::estimate(&chains).unwrap();
         let mean_error: MeanMcse = prelude::MeanMcse::estimate(&chains).unwrap();
         let quantile_error: QuantileMcse = prelude::QuantileMcse::estimate(&chains, 0.5).unwrap();
-        (mean, bulk, quantile, tail, mean_error, quantile_error)
+        let report: MultiChainDiagnostics<'_> =
+            prelude::MultiChainDiagnostics::new(&chains).unwrap();
+        let median: QuantileDiagnostics = report.quantile(0.5).unwrap();
+        (
+            mean,
+            bulk,
+            quantile,
+            tail,
+            mean_error,
+            quantile_error,
+            median,
+        )
     };
     let timing: DiagnosticTiming =
         prelude::DiagnosticTiming::try_new(Duration::from_secs(2), 2, 8).unwrap();
@@ -367,6 +378,9 @@ fn precision_diagnostics_share_public_paths_and_outlive_borrowed_storage() {
     let _: prelude::TailEss = tail;
     let _: prelude::MeanMcse = mean_error;
     let _: prelude::QuantileMcse = quantile_error;
+    let _: prelude::QuantileDiagnostics = median;
+    assert_eq!(median.ess(), quantile);
+    assert_eq!(median.mcse(), Ok(quantile_error));
     assert_eq!(mean_error.effective_sample_size(), &mean);
     assert_eq!(quantile_error.effective_sample_size(), &quantile);
     assert!(mean_error.value() > 0.0);

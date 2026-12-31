@@ -311,7 +311,9 @@ Its `run` field is the original integer ID and `request_sha256` hashes the exact
 For a confirmed rejection before run creation, follow [rejected dispatches](#retry-a-rejected-dispatch).
 
 **Wait for the original run.** Check the crate against the signed manifest and the archive, policy and acceptance against the staged transfer.
-Only if `fetch` or `confirm-draft` alone failed and its **Confirm exhausted GitHub read retries** step succeeded, request recovery on that run.
+The `fetch` job shares a 300-minute deadline across inventory checks, recovery and downloads. Its job limit is 330 minutes.
+The `confirm-draft` job allows 270 minutes. Only if one of these jobs alone failed and its **Confirm exhausted GitHub read retries** step
+succeeded, request recovery on that run.
 
 ```bash
 with_evidence_backup just release-benchmarks "$TAG" --resume-fetch "${BENCHMARK_RUN_ID:?Set the original benchmark run ID}"
@@ -429,7 +431,7 @@ with_evidence_backup just release-upload "$TAG" "${FAILED_RUN_ID:?Set the latest
 Record the new dispatch and return to [2.6](RELEASING.md#26-request-publication-to-cratesio).
 
 **Verification canceled or timed out before any publisher started.** Check the exact version. If present, verify its checksum. If absent, hold the upload
-and retain the dispatch inputs, ID and attempt history for the RRT maintainer. RRT 0.3.7 requires a failed verifier for a replacement dispatch
+and retain the dispatch inputs, ID and attempt history for the RRT maintainer. RRT 0.3.8 requires a failed verifier for a replacement dispatch
 or a previously started publisher for a same-run retry.
 
 [Resume at 2.7](RELEASING.md#27-approve-and-watch-the-upload).
@@ -462,5 +464,5 @@ local commits for inspection.
 
 [Resume at 2.9](RELEASING.md#29-complete-the-release).
 
-[writer]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response
-[benchmark]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response
+[writer]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/PREPARING_DRAFTS.md#stage-after-the-original-writer-lost-the-creation-response
+[benchmark]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#recover-a-lost-benchmark-dispatch-response

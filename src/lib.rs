@@ -537,6 +537,11 @@
 //! uses beta/order-statistic bounds. Both report original-unit uncertainty in
 //! estimated summaries, distinct from target spread and blocked binning errors.
 //!
+//! For several metrics on the same chains, [`MultiChainDiagnostics::new`]
+//! shares rank-normalized scores between R-hat and bulk ESS and reuses ESS
+//! for mean and quantile MCSE. [`QuantileDiagnostics`] preserves a successful
+//! indicator ESS even when the MCSE interval collapses.
+//!
 //! These estimators and their error types are available in the shared [`prelude`]
 //! with default features. They do not depend on the optional `serde` checkpoint
 //! feature. Read the linked estimator contracts for minimum lengths, truncation,
@@ -631,7 +636,7 @@ pub use diagnostics::{ChainId, Trace, TraceError, TraceRecord, TraceRecorder, Tr
 pub use error::{DelayedCommitLogProbMismatch, McmcError};
 pub use ess::{
     DiagnosticTiming, DiagnosticTimingError, EssEstimate, EssEstimator, MeanMcse, MonteCarloError,
-    QuantileMcse, TailEss,
+    MultiChainDiagnostics, QuantileDiagnostics, QuantileMcse, TailEss,
 };
 pub use observable::{
     Observable, ObservedStepError, ObservedStreamError, SampleBuffer, TryAccumulator, TryObservable,
@@ -718,12 +723,13 @@ pub mod prelude {
         BinningAnalysis, BinningEstimate, Chain, ChainCheckpoint, ChainId, CombinedRhat,
         DelayedCommitLogProbMismatch, DiagnosticTiming, DiagnosticTimingError, EssEstimate,
         EssEstimator, EssRateError, FoldedRankNormalizedSplitRhat, IntegratedAutocorrelationTime,
-        InvalidThinningInterval, McmcError, MeanMcse, MonteCarloError, Observable,
-        ObservedIntoRunResult, ObservedStepError, ObservedStreamError, OnlineStats,
-        PooledRankError, PooledRanks, QuantileMcse, RankNormalizedSplitRhat, SampleBuffer, Sampler,
-        SplitRhat, SplitRhatError, StatisticsError, TailEss, Target, ThinningInterval, Trace,
-        TraceError, TraceRecord, TraceRecorder, TraceStepOutcome, TryAccumulator, TryObservable,
-        TryObservedIntoRunResult, TryThinnedObservedRunResult, TunableProposal,
+        InvalidThinningInterval, McmcError, MeanMcse, MonteCarloError, MultiChainDiagnostics,
+        Observable, ObservedIntoRunResult, ObservedStepError, ObservedStreamError, OnlineStats,
+        PooledRankError, PooledRanks, QuantileDiagnostics, QuantileMcse, RankNormalizedSplitRhat,
+        SampleBuffer, Sampler, SplitRhat, SplitRhatError, StatisticsError, TailEss, Target,
+        ThinningInterval, Trace, TraceError, TraceRecord, TraceRecorder, TraceStepOutcome,
+        TryAccumulator, TryObservable, TryObservedIntoRunResult, TryThinnedObservedRunResult,
+        TunableProposal,
     };
 
     /// Prelude for by-value proposals.

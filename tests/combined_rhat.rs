@@ -2,7 +2,8 @@
 
 use approx::assert_relative_eq;
 use markov_chain_monte_carlo::prelude::{
-    CombinedRhat, FoldedRankNormalizedSplitRhat, RankNormalizedSplitRhat, SplitRhatError,
+    CombinedRhat, FoldedRankNormalizedSplitRhat, MultiChainDiagnostics, RankNormalizedSplitRhat,
+    SplitRhatError,
 };
 
 /// Preserve the fixture case and component in numerical failure diagnostics.
@@ -25,6 +26,7 @@ fn assert_invalid_input(chains: &[&[f64]], expected: fn(SplitRhatError) -> bool,
             FoldedRankNormalizedSplitRhat::estimate(chains).map(drop),
         ),
         ("combined", CombinedRhat::estimate(chains).map(drop)),
+        ("shared", MultiChainDiagnostics::new(chains).map(drop)),
     ] {
         let error = result.expect_err("invalid raw inputs must be rejected");
         assert!(
@@ -86,6 +88,8 @@ fn posterior_fixtures_and_input_immutability() {
         let borrowed: Vec<_> = chains.iter().map(Vec::as_slice).collect();
         let report = CombinedRhat::estimate(&borrowed)
             .unwrap_or_else(|error| panic!("{name}: input rejected: {error:?}"));
+        let shared = MultiChainDiagnostics::new(&borrowed).unwrap();
+        assert_eq!(shared.combined_rhat(), report, "{name}");
         let location = report
             .rank_normalized()
             .unwrap_or_else(|error| panic!("{name}: location unavailable: {error:?}"));
@@ -278,6 +282,9 @@ fn overflow_safe_median_and_deviations_preserve_scale_equivalence() {
     let large_b = b.map(|x| x * scale);
     let expected = CombinedRhat::estimate(&[&a, &b]).unwrap();
     let actual = CombinedRhat::estimate(&[&large_a, &large_b]).unwrap();
+    let inputs: [&[f64]; 2] = [&large_a, &large_b];
+    let shared = MultiChainDiagnostics::new(&inputs).unwrap();
+    assert_eq!(shared.combined_rhat(), actual);
     assert_relative_eq!(
         actual.value().unwrap(),
         expected.value().unwrap(),
@@ -330,6 +337,9 @@ fn subnormal_folding_and_unresolved_rescaling_are_explicit() {
         f64::MAX,
     ];
     let report = CombinedRhat::estimate(&[&mixed, &mixed]).unwrap();
+    let inputs: [&[f64]; 2] = [&mixed, &mixed];
+    let shared = MultiChainDiagnostics::new(&inputs).unwrap();
+    assert_eq!(shared.combined_rhat(), report);
     assert!(report.rank_normalized().is_ok());
     assert_eq!(
         report.folded().unwrap_err(),

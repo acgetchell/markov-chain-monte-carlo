@@ -25,6 +25,11 @@ use crate::{
     clippy::redundant_pub_crate,
     reason = "share the acceptance calculation with diagnostics while keeping it internal"
 )]
+#[expect(
+    clippy::inline_always,
+    reason = "specialize log acceptance for symmetric proposals across step modes"
+)]
+#[inline(always)]
 pub(crate) fn log_acceptance_ratio(current: f64, proposed: f64, log_q: f64) -> f64 {
     let target_difference = proposed - current;
     if log_q == 0.0 || !log_q.is_finite() || !current.is_finite() || !proposed.is_finite() {
@@ -58,22 +63,12 @@ pub(crate) fn log_acceptance_ratio(current: f64, proposed: f64, log_q: f64) -> f
     }
 }
 
-/// Decide acceptance from a precomputed `log(u)`.
-///
-/// This helper keeps the edge-case policy in one place: nonnegative
-/// log-acceptance ratios always accept, negative ratios compare in log space,
-/// and NaN acceptance ratios are treated as ordinary rejections.
+/// Compare against a precomputed log-uniform draw. For 0 < u < 1,
+/// log(u) is negative, so a nonnegative log ratio always accepts. An ordered
+/// comparison rejects NaN, including the indeterminate -∞ − (-∞).
+#[inline]
 fn accept_from_log_uniform(log_alpha: f64, log_u: f64) -> bool {
-    // NaN can arise from valid inputs such as -inf - (-inf); treat that as a
-    // zero acceptance probability instead of relying on float comparison quirks.
-    if log_alpha.is_nan() {
-        cold_path();
-        false
-    } else if log_alpha >= 0.0 {
-        true
-    } else {
-        log_u < log_alpha
-    }
+    log_u < log_alpha
 }
 
 /// Draw a log-uniform variate and apply Metropolis-Hastings acceptance.
@@ -82,8 +77,14 @@ fn accept_from_log_uniform(log_alpha: f64, log_u: f64) -> bool {
 /// acceptance rule without exponentiating tiny probabilities. The finite set
 /// of representable `Open01` draws still limits the smallest attainable draw.
 fn accept_log_alpha<R: Rng + ?Sized>(log_alpha: f64, rng: &mut R) -> bool {
-    let log_u: f64 = rng.sample::<f64, _>(Open01).ln();
-    accept_from_log_uniform(log_alpha, log_u)
+    // Always advance the RNG, even for a tie or an impossible move.
+    // Skip the logarithm for those two exact cases. Branching on every
+    // positive log ratio instead is costly for continuous random walks.
+    let u: f64 = rng.sample(Open01);
+    if log_alpha == 0.0 || log_alpha == f64::NEG_INFINITY {
+        return log_alpha == 0.0;
+    }
+    accept_from_log_uniform(log_alpha, u.ln())
 }
 
 /// Check a proposed state's log-probability.
@@ -91,38 +92,41 @@ fn accept_log_alpha<R: Rng + ?Sized>(log_alpha: f64, rng: &mut R) -> bool {
 /// This centralizes the crate's numeric contract for proposed states:
 /// finite values and `-inf` are allowed, while NaN and `+inf` are reported
 /// with the proposal-specific `McmcError` variants.
+#[inline]
 fn check_proposed_log_prob(log_prob: f64) -> Result<(), McmcError> {
-    if log_prob.is_nan() {
-        cold_path();
-        return Err(McmcError::NanProposedLogProb);
+    if log_prob < f64::INFINITY {
+        return Ok(());
     }
-    if log_prob == f64::INFINITY {
-        cold_path();
-        return Err(McmcError::InfiniteProposedLogProb);
-    }
-    Ok(())
+    cold_path();
+    Err(if log_prob.is_nan() {
+        McmcError::NanProposedLogProb
+    } else {
+        McmcError::InfiniteProposedLogProb
+    })
 }
 
 /// Check a proposal log q-ratio.
 ///
 /// This keeps by-value, in-place, and delayed proposal paths orthogonal in
 /// implementation while preserving identical NaN and `+inf` error semantics.
+#[inline]
 fn check_log_q_ratio(log_q: f64) -> Result<(), McmcError> {
-    if log_q.is_nan() {
-        cold_path();
-        return Err(McmcError::NanLogQRatio);
+    if log_q < f64::INFINITY {
+        return Ok(());
     }
-    if log_q == f64::INFINITY {
-        cold_path();
-        return Err(McmcError::InfiniteLogQRatio);
-    }
-    Ok(())
+    cold_path();
+    Err(if log_q.is_nan() {
+        McmcError::NanLogQRatio
+    } else {
+        McmcError::InfiniteLogQRatio
+    })
 }
 
 /// Check that a delayed commit produced the target score used for acceptance.
 ///
 /// Target scores are not generally injective, so equality here establishes
 /// score consistency rather than identity of the planned and committed states.
+#[inline]
 fn check_committed_log_prob(scored: f64, committed: f64) -> Result<(), McmcError> {
     if committed.is_nan() {
         cold_path();
@@ -1061,16 +1065,16 @@ impl<S> Chain<S> {
         target: &T,
     ) -> Result<(), McmcError> {
         let log_prob = target.log_prob(&self.state);
-        if log_prob.is_nan() {
-            cold_path();
-            return Err(McmcError::NanCurrentLogProb);
+        if log_prob < f64::INFINITY {
+            self.log_prob = log_prob;
+            return Ok(());
         }
-        if log_prob == f64::INFINITY {
-            cold_path();
-            return Err(McmcError::InfiniteCurrentLogProb);
-        }
-        self.log_prob = log_prob;
-        Ok(())
+        cold_path();
+        Err(if log_prob.is_nan() {
+            McmcError::NanCurrentLogProb
+        } else {
+            McmcError::InfiniteCurrentLogProb
+        })
     }
 
     #[cfg(test)]
@@ -1138,6 +1142,11 @@ impl<S> Chain<S> {
         self.step_with_mode::<DiscardValueTelemetry, T, P, R>(target, proposal, rng)
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "specialize by-value stepping inside sampler and observation loops"
+    )]
+    #[inline(always)]
     fn step_with_mode<
         M: ValueTelemetryMode,
         T: Target<S> + ?Sized,
@@ -1428,6 +1437,7 @@ impl<S> Chain<S> {
     }
 
     /// Execute one delayed transition with a statically selected telemetry policy.
+    #[inline]
     fn step_delayed_with_mode<
         M: DelayedTelemetryMode<S, P>,
         T: Target<S> + ?Sized,
@@ -2139,6 +2149,39 @@ mod tests {
             !accept_log_alpha(f64::NAN, &mut rng),
             "NaN log acceptance ratio should be an explicit rejection"
         );
+    }
+
+    #[test]
+    fn acceptance_preserves_strict_log_threshold_and_one_draw_per_decision() {
+        for seed in 0..16 {
+            let mut reference = StdRng::seed_from_u64(seed);
+            let log_u = reference.sample::<f64, _>(Open01).ln();
+            let next = reference.random::<u64>();
+            for log_alpha in [
+                f64::NEG_INFINITY,
+                -800.0,
+                log_u.next_down(),
+                log_u,
+                log_u.next_up(),
+                -0.0,
+                0.0,
+                1.0,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                let mut rng = StdRng::seed_from_u64(seed);
+                assert_eq!(
+                    accept_log_alpha(log_alpha, &mut rng),
+                    log_u < log_alpha,
+                    "seed {seed}, log_alpha {log_alpha}"
+                );
+                assert_eq!(
+                    rng.random::<u64>(),
+                    next,
+                    "seed {seed}, log_alpha {log_alpha}"
+                );
+            }
+        }
     }
 
     #[test]

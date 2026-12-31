@@ -2,8 +2,6 @@
 # Install just: https://github.com/casey/just
 # Usage: just <command> or just --list
 
-# Read the retained report pointer only when a recipe needs it.
-set lazy
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 # Prepare native source receipts and registry inputs before release provenance checks.
@@ -22,6 +20,7 @@ dependency-source name *args:
     {{ _run }} research-repo-tools deps source "$@"
 
 rrt := "uv run --locked --group dev research-repo-tools"
+_installed_rrt := "uv run --locked --no-sync --no-python-downloads research-repo-tools"
 _run := rrt + " toolchain run --"
 # Keep the locked verifier outside the checkout at the same path across staging retries.
 release_environment := absolute_path("../release-handoffs/.controllers/" + sha256(justfile_directory()))
@@ -42,6 +41,7 @@ actions-check:
 update-actions *args:
     uv run --locked --only-group tooling --inexact research-repo-tools actions update --policy .github/action-updates.toml {{ actions_inputs }} "$@"
 
+_notebook_runner := "uv run --locked --group dev --group notebook research-repo-tools"
 fast_notebooks := "notebooks/ising_trace_analysis.ipynb notebooks/diagnostic_plots.ipynb"
 slow_notebooks := ""
 
@@ -64,14 +64,14 @@ _run-examples configuration:
     MCMC_SOURCE_REVISION="$revision" MCMC_SOURCE_DIRTY="$dirty" {{ _run }} research-repo-tools validation cargo-examples {{ quote(configuration) }}
 
 # System prerequisites remain outside the shared managed toolchain.
-_ensure-jq:
-    uv run --locked --only-group tooling research-repo-tools validation require jq
+_ensure-jq runner="uv run --locked --only-group tooling research-repo-tools":
+    {{ runner }} validation require jq
 
 _ensure-uv-stable:
     uv run --no-config --no-sync --no-python-downloads research-repo-tools deps check-uv
 
 _notebook-all mode:
-    uv run --locked --group dev --group notebook research-repo-tools files run --include '*.ipynb' --exclude '*/.ipynb_checkpoints/*' -- research-repo-tools notebooks {{ quote(mode) }}
+    {{ _notebook_runner }} files run --include '*.ipynb' --exclude '*/.ipynb_checkpoints/*' -- research-repo-tools notebooks {{ quote(mode) }}
 
 # GitHub Actions workflow validation
 [group('validation')]
@@ -143,14 +143,7 @@ changelog-rebuild *args: sync
 # Generate a prospective release using the citation date unless an ISO date is supplied.
 [group('release')]
 changelog-release tag date="": sync
-    #!/usr/bin/env bash
-    set -euo pipefail
-    args=(--tag {{ quote(tag) }})
-    date={{ quote(date) }}
-    if [[ -n "$date" ]]; then
-        args+=(--date "$date")
-    fi
-    {{ _run }} research-repo-tools changelog generate "${args[@]}"
+    {{ _run }} research-repo-tools changelog generate --tag {{ quote(tag) }}{{ if date == "" { "" } else { " --date " + quote(date) } }}
 
 alias changelog-unreleased := changelog-release
 
@@ -201,12 +194,16 @@ ci-repository-tooling: changelog-check action-lint actions-check workflow-allowl
 ci-rust: check-rust doc test-rust-ci test-doc validate-examples
     @echo "✅ Rust CI checks complete!"
 
-# Clean build artifacts
+# Remove obsolete managed tools, old coverage and stale reviews and prune uv's cache. Preview with --dry-run.
 [group('build and setup')]
-clean:
+[positional-arguments]
+clean *args:
+    uv run --no-cache --locked --no-sync --no-python-downloads research-repo-tools clean "$@"
+
+# Remove Cargo build artifacts, including local LLVM coverage builds.
+[group('build and setup')]
+clean-build:
     {{ _run }} cargo clean
-    rm -rf target/llvm-cov
-    rm -rf coverage
 
 # Fast core-library Clippy linting used by `just check`.
 [group('validation')]
@@ -221,9 +218,6 @@ clippy-all-targets:
 # Coverage analysis for local development (HTML output)
 [group('tests and coverage')]
 coverage:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
     mkdir -p target/llvm-cov
     {{ _run }} cargo llvm-cov {{ _coverage_base_args }} --open --output-dir target/llvm-cov
     echo "Coverage report generated: target/llvm-cov/html/index.html"
@@ -231,9 +225,6 @@ coverage:
 # Coverage analysis for CI (XML output for codecov)
 [group('tests and coverage')]
 coverage-ci:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
     mkdir -p coverage
     {{ _run }} cargo llvm-cov {{ _coverage_base_args }} --cobertura --output-path coverage/cobertura.xml
     just coverage-report
@@ -332,10 +323,7 @@ notebook-clear-outputs-all: (_notebook-all 'clear')
 # Execute the configured fast notebook set headlessly.
 [group('notebooks')]
 notebook-execute-fast: notebook-sync diagnostic-plots-data
-    #!/usr/bin/env bash
-    set -euo pipefail
-    notebooks=( {{ fast_notebooks }} )
-    uv run --locked --group dev --group notebook research-repo-tools notebooks execute "${notebooks[@]}"
+    {{ _notebook_runner }} notebooks execute {{ fast_notebooks }}
 
 # Export reproducible rank/prefix data with build-time source provenance.
 [group('notebooks')]
@@ -344,7 +332,7 @@ diagnostic-plots-data: validate-ising-example
 # Render original-chain ranks and prefix ESS efficiency from Rust exports.
 [group('notebooks')]
 diagnostic-plots: notebook-sync diagnostic-plots-data
-    uv run --locked --group dev --group notebook research-repo-tools notebooks execute notebooks/diagnostic_plots.ipynb
+    {{ _notebook_runner }} notebooks execute notebooks/diagnostic_plots.ipynb
 
 # Tracked figures must use the example outputs and standard destination.
 _check-figure-inputs:
@@ -359,15 +347,7 @@ diagnostic-plots-figures: _check-figure-inputs diagnostic-plots
 # Execute the explicitly configured slow notebook set headlessly.
 [group('notebooks')]
 notebook-execute-slow:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    notebooks=( {{ slow_notebooks }} )
-    if [ "${#notebooks[@]}" -eq 0 ]; then
-        echo "No slow notebooks configured."
-        exit 0
-    fi
-    just notebook-sync
-    uv run --locked --group dev --group notebook research-repo-tools notebooks execute "${notebooks[@]}" --timeout 1800
+    {{ if slow_notebooks == "" { 'echo "No slow notebooks configured."' } else { "just notebook-sync && " + _notebook_runner + " notebooks execute " + slow_notebooks + " --timeout 1800" } }}
 
 # Regenerate the tracked Ising figure from the example trace and notebook.
 [group('notebooks')]
@@ -394,22 +374,16 @@ performance +args:
 performance-baseline tag:
     {{ _run }} research-repo-tools performance baseline tooling/benchmark.toml {{ quote(tag) }} {{ quote("markov-chain-monte-carlo-" + tag + "-criterion-baseline.tar.gz") }}
 
-# Only the exact v0.5.3 latest pointer selects the original build probe.
-latest_run := justfile_directory() / "docs/performance/runs/latest.json"
-latest_digest := if path_exists(latest_run) == "true" { sha256_file(latest_run) } else { "" }
-active_report := "tooling/performance-report.toml"
-retained_report := if latest_digest == "bcd3d5607b9a0eeb2ded59cd12ef82e2a9c9380886319317766ed76801fb3142" { "tooling/performance-report-v0.5.3.toml" } else { active_report }
-
 # Verify the active report and its retained run inventory without measuring.
 [group('validation')]
 performance-check:
-    uv run --locked --group dev research-repo-tools performance promote {{ retained_report }} --check
+    {{ rrt }} performance promote tooling/performance-report.toml --check
 
 # Rebuild and promote the shared report from retained or explicitly saved evidence.
 [group('benchmarks and performance')]
 [positional-arguments]
 performance-doc *args: sync
-    uv run --locked --group dev research-repo-tools performance promote {{ if args =~ '^(--check|--preview)?$' { retained_report } else { active_report } }} "$@"
+    {{ rrt }} performance promote tooling/performance-report.toml "$@"
 
 # Compare historical two-file GitHub Release assets without local benchmark runs.
 [group('benchmarks and performance')]
@@ -452,17 +426,17 @@ publish-check: release-package
 # Check all Python files and fixtures with the complete configured Ruff and Ty policy.
 [group('validation')]
 python-check: sync
-    uv run --locked --no-sync --no-python-downloads research-repo-tools python check
+    {{ _installed_rrt }} python check
 
 # Apply configured Ruff fixes and formatting to all Python files and fixtures.
 [group('validation')]
 python-fix: sync
-    uv run --locked --no-sync --no-python-downloads research-repo-tools python fix
+    {{ _installed_rrt }} python fix
 
 # Type-check every discovered Python file and fixture with Ty.
 [group('validation')]
 python-typecheck: sync
-    uv run --locked --no-sync --no-python-downloads research-repo-tools python typecheck
+    {{ _installed_rrt }} python typecheck
 
 # Prepare drafts, retrieve original receipts, verify targets, or upload attachments.
 [group('release')]
@@ -647,11 +621,11 @@ security-findings *args:
 
 # Scan all reachable Git history and current tracked/nonignored files with redacted reports.
 [group('security')]
-security-secrets:
-    uv run --locked --only-group tooling research-repo-tools security secrets
+[positional-arguments]
+security-secrets *args:
+    uv run --locked --only-group tooling research-repo-tools security secrets "$@"
 
-# Repository-owned Semgrep rules for project-specific diagnostics.
-# Git glob mode includes both direct and nested files; keep scope aligned with semgrep.yaml.
+# Scan paths covered by the local and shared Semgrep rules.
 [group('validation')]
 semgrep:
     {{ rrt }} semgrep scan \
@@ -659,12 +633,12 @@ semgrep:
         --include ':(glob)examples/**/*.rs' --include ':(glob)benches/**/*.rs' \
         --include ':(glob).github/workflows/**/*.yml' --include ':(glob).github/workflows/**/*.yaml' \
         --include ':(glob).github/actions/**/*.yml' --include ':(glob).github/actions/**/*.yaml' \
-        --include ':(glob)github-actions/**/*.yml' --include ':(glob)github-actions/**/*.yaml' \
+        --include ':(glob)**/action.yml' --include ':(glob)**/action.yaml' \
         --include AGENTS.md --include CONTRIBUTING.md --include README.md \
         --include ':(glob)docs/**/*.md' --include justfile --include ':(glob)tests/tooling/**/*.py' \
         --exclude 'tests/semgrep/**' --exclude 'docs/performance/**' --output target/security/semgrep
 
-# Validate repository-owned Semgrep rules against annotated fixtures.
+# Check local and shared Semgrep rules against their annotated fixtures.
 [group('validation')]
 semgrep-test:
     {{ rrt }} semgrep check-fixtures
@@ -679,17 +653,32 @@ semgrep-validate:
 setup: _ensure-jq
     uv run --locked --managed-python --only-group tooling research-repo-tools setup
 
-# Preview a shared-package/Python migration outside the current environment.
+# Preview the next compatible supplier or select an exact version outside the current environment.
 [group('build and setup')]
 [positional-arguments]
-shared-python-plan version:
-    uvx --no-config --isolated --managed-python --from "research-repo-tools==$1" research-repo-tools toolchain adopt --dry-run
+shared-python-plan version="auto":
+    if [ "$1" = auto ]; then \
+        uv run --isolated --locked --only-group tooling research-repo-tools deps update-python --adopt-supplier tooling --dry-run; \
+    else \
+        uvx --no-config --isolated --managed-python --from "research-repo-tools==$1" research-repo-tools toolchain adopt --dry-run; \
+    fi
 
-# Adopt the selected shared package and its Python baseline, environment, and kernel.
+# Apply the reviewed supplier, toolchain and workflow changes from shared-python-plan.
 [group('build and setup')]
 [positional-arguments]
-shared-python-update version:
-    uvx --no-config --isolated --managed-python --from "research-repo-tools==$1" research-repo-tools toolchain adopt --apply
+shared-python-update version plan_id="":
+    if [ "$1" = auto ]; then \
+        uv run --isolated --locked --only-group tooling research-repo-tools deps update-python --adopt-supplier tooling --apply-plan "${2:?Pass the reviewed plan ID}"; \
+    elif [ -n "$2" ]; then \
+        uvx --no-config --isolated --managed-python --from "research-repo-tools==$1" research-repo-tools toolchain adopt --apply-plan "$2"; \
+    else \
+        uvx --no-config --isolated --managed-python --from "research-repo-tools==$1" research-repo-tools toolchain adopt --apply; \
+    fi
+
+# Verify the isolated signer and reusable workflow against the published supplier.
+[group('validation')]
+shared-python-workflows-check:
+    uv run --isolated --locked --only-group tooling research-repo-tools toolchain supplier-workflows-check
 
 # Check repository spelling.
 [group('validation')]
@@ -769,14 +758,15 @@ toml-lint:
 
 # Inspect declared tools without installing or synchronizing anything.
 [group('build and setup')]
-tools-check: _ensure-jq
-    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain check
+[positional-arguments]
+tools-check *args: (_ensure-jq _installed_rrt)
+    {{ _installed_rrt }} toolchain check "$@"
 
 # Preview obsolete shared tool installs; --apply removes them, --keep-root retains other consumers' pins.
 [group('build and setup')]
 [positional-arguments]
 tools-clean *args:
-    uv run --locked --no-sync --no-python-downloads research-repo-tools toolchain clean "$@"
+    {{ _installed_rrt }} toolchain clean "$@"
 
 # Install or repair verified release binaries without rebuilding Cargo tools.
 [group('build and setup')]

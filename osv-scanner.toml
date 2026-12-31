@@ -1,0 +1,5 @@
+# Remove this entry as soon as uv.lock selects a patched Pillow release (see #262).
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+effectiveUntil = 2027-01-12
+reason = "Pillow 13.0.0 is a Matplotlib dependency for notebooks. Neither notebook uses ImageMath. Awaiting Pillow 13.1.0."

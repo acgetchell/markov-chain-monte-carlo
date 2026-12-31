@@ -190,6 +190,7 @@ impl AdaptiveScale {
     }
 
     /// Advance the bounded schedule after one completed transition.
+    #[inline]
     fn update(&mut self, accepted: bool) {
         let Some(next) = self.completed_steps.checked_add(1) else {
             return;

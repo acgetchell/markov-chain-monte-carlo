@@ -5,6 +5,8 @@ use std::error::Error;
 
 use rand::Rng;
 
+use crate::numerics::count_as_f64;
+
 /// One endpoint's inputs to a weighted discrete proposal ratio.
 ///
 /// Grouping the selected move-family weight, the endpoint's total family
@@ -204,6 +206,7 @@ impl DiscreteProposalRatio {
     /// assert!((log_q_ratio - 2.0_f64.ln()).abs() < 1e-12);
     /// # Ok::<(), DiscreteProposalRatioError>(())
     /// ```
+    #[inline]
     pub fn from_counts(
         forward_site_count: usize,
         reverse_site_count: usize,
@@ -341,6 +344,20 @@ impl DiscreteProposalRatio {
             return f64::NEG_INFINITY;
         }
 
+        // With unit weights both products have the same power-of-two
+        // factor. Cancel it before constructing the multiword products.
+        #[expect(
+            clippy::float_cmp,
+            reason = "only exact unit weights use the count formula"
+        )]
+        if self.forward_weight == 1.0
+            && self.forward_weight_sum == 1.0
+            && self.reverse_weight == 1.0
+            && self.reverse_weight_sum == 1.0
+        {
+            return count_log_ratio(self.forward_site_count, reverse_site_count);
+        }
+
         let (numerator, n_exp) = weighted_site_product(
             self.reverse_weight,
             self.forward_weight_sum,
@@ -352,9 +369,7 @@ impl DiscreteProposalRatio {
             reverse_site_count,
         );
         let shift = n_exp - d_exp;
-        // Each factor's normalized significand spans less than a factor of
-        // two. Beyond three exponent bits the products cannot nearly cancel.
-        if shift.abs() > 3 {
+        if shift.abs() > MAX_ALIGNED_SHIFT {
             return f64::from(shift)
                 .mul_add(LN_2, (numerator.as_f64() / denominator.as_f64()).ln());
         }
@@ -432,6 +447,29 @@ impl fmt::Display for DiscreteProposalRatioError {
 
 impl Error for DiscreteProposalRatioError {}
 
+// Three normalized factors can differ by less than 2^3 in product.
+// Beyond this exponent gap the products cannot nearly cancel. Use the
+// same cutoff for unit weights to preserve the rounding of the log ratio.
+const MAX_ALIGNED_SHIFT: i32 = 3;
+
+/// Evaluate the same two regimes as the weighted ratio. Subtract nearby
+/// counts before rounding so even adjacent counts above 2^53 stay distinct.
+fn count_log_ratio(forward: NonZeroUsize, reverse: NonZeroUsize) -> f64 {
+    let a = forward.get();
+    let b = reverse.get();
+    let shift = b.leading_zeros().cast_signed() - a.leading_zeros().cast_signed();
+    if shift.abs() > MAX_ALIGNED_SHIFT {
+        let numerator = count_as_f64(a << a.leading_zeros());
+        let denominator = count_as_f64(b << b.leading_zeros());
+        return f64::from(shift).mul_add(LN_2, (numerator / denominator).ln());
+    }
+    match a.cmp(&b) {
+        Ordering::Equal => 0.0,
+        Ordering::Greater => (count_as_f64(a - b) / count_as_f64(b)).ln_1p(),
+        Ordering::Less => -(count_as_f64(b - a) / count_as_f64(a)).ln_1p(),
+    }
+}
+
 /// Exact product of two binary64 significands and one site count (at most 170 bits).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SiteProduct {
@@ -442,11 +480,8 @@ struct SiteProduct {
 impl SiteProduct {
     /// Align nearby exponents before subtracting. At most three extra bits are needed.
     const fn shift_left(self, bits: u32) -> Self {
-        if bits == 0 {
-            return self;
-        }
         Self {
-            high: (self.high << bits) | (self.low >> (128 - bits)),
+            high: self.high.funnel_shl(self.low, bits),
             low: self.low << bits,
         }
     }
@@ -1393,12 +1428,60 @@ mod tests {
     }
 
     #[test]
+    fn site_product_alignment_matches_exact_doubling() {
+        // The low word starts with 0b101, so successive doublings carry, then don't, then carry.
+        let product = SiteProduct {
+            high: 7,
+            low: (0b101 << 125) | 1,
+        };
+        let (mut high, mut low) = (product.high, product.low);
+        for bits in 0..=3 {
+            let aligned = product.shift_left(bits);
+            assert_eq!((aligned.high, aligned.low), (high, low), "shift by {bits}");
+            let (doubled, carry) = low.overflowing_add(low);
+            high = high + high + u128::from(carry);
+            low = doubled;
+        }
+    }
+
+    #[test]
     fn discrete_proposal_ratio_accounts_for_site_counts() {
         let ratio = DiscreteProposalRatio::from_counts(3, 1)
             .unwrap()
             .log_q_ratio();
 
         assert_relative_eq!(ratio, 3.0_f64.ln(), epsilon = 1e-12);
+    }
+
+    #[test]
+    fn count_ratios_match_exact_weighted_products_across_exponent_boundaries() {
+        // Scaling every weight by two keeps the same significands and
+        // probabilities while exercising the general multiword calculation.
+        let endpoint = |count| DiscreteProposalEndpoint::new(2.0, 2.0, count);
+        for bit in 0..usize::BITS {
+            let base = 1_usize << bit;
+            for a in [base, base + 1, usize::MAX] {
+                for b in [
+                    0,
+                    1,
+                    base - 1,
+                    base,
+                    base + 1,
+                    base >> 3,
+                    base >> 4,
+                    usize::MAX,
+                ] {
+                    let simple = DiscreteProposalRatio::from_counts(a, b).unwrap();
+                    let weighted =
+                        DiscreteProposalRatio::from_endpoints(endpoint(a), endpoint(b)).unwrap();
+                    assert_eq!(
+                        simple.log_q_ratio().to_bits(),
+                        weighted.log_q_ratio().to_bits(),
+                        "{a} / {b}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

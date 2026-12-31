@@ -81,9 +81,6 @@ def test_normal_alias_and_preview_support_an_optional_explicit_date() -> None:
     empty = dry_run(ROOT, "changelog-release", ["v0.5.2", ""]).stderr
     explicit = dry_run(ROOT, "changelog-release", ["v0.5.2", "2000-02-29"]).stderr
     assert implicit == empty
-    assert "args=(--tag 'v0.5.2')" in implicit
-    assert "date=''" in implicit
-    assert "date='2000-02-29'" in explicit
-    assert 'args+=(--date "$date")' in explicit
-    assert 'research-repo-tools changelog generate "${args[@]}"' in implicit
+    assert implicit.rstrip().endswith("research-repo-tools changelog generate --tag 'v0.5.2'")
+    assert explicit.rstrip().endswith("research-repo-tools changelog generate --tag 'v0.5.2' --date '2000-02-29'")
     assert 'research-repo-tools changelog generate --dry-run "$@"' in dry_run(ROOT, "changelog-preview", ["--tag", "v0.5.2"]).stderr

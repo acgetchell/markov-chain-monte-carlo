@@ -94,7 +94,8 @@ receipt and the reviewed transfer to the protected workflow dispatch. Both the a
 The read-only job dry-runs Cargo publication and verifies the reproduced archive. After approval, the publisher authenticates the original runtime and dispatch
 attempt, reproduces the crate, and checks its bytes against the signed archive and registry absence. It compares the same archive with a package made inside the
 digest-pinned upload image and checks registry absence again immediately before obtaining the short-lived token. It runs `cargo publish --locked --no-verify`
-in a fresh container with a read-only source mount.
+in a fresh container. Both containers mount the source and RRT's verified Rust sysroot read-only. Their search path selects Cargo and rustc from
+`/opt/rust/bin` and excludes the image's rustup proxies. The Bookworm image supplies Git and system libraries.
 
 The workflow serializes uploads for the crate and checks the registry checksum even after Cargo reports an upload timeout. To resume, use the retained
 deployment or verify the already published version against the immutable crate.

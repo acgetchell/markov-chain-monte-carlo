@@ -54,10 +54,12 @@ def test_draft_policy_names_the_original_workflow_jobs_and_journals() -> None:
     assert "draft-state/draft-receipt.json" in writer["steps"][-2]["with"]["path"]
 
 
-def test_draft_confirmation_allows_the_full_github_read_budget() -> None:
+def test_benchmark_jobs_allow_the_full_github_read_budget() -> None:
     workflow = yaml.safe_load((WORKFLOW.parent / "release-benchmarks.yml").read_bytes())
+    # Retrieval has a shared 300-minute deadline for inventory checks and downloads.
+    assert workflow["jobs"]["fetch"]["timeout-minutes"] >= 300 + 30
     confirm = workflow["jobs"]["confirm-draft"]
-    # RRT 0.3.7 reads release, assets, tag ref and at most five tag objects.
+    # Confirmation reads the release, assets, tag ref and at most five tag objects.
     # Leave room for setup, retry delays and the transient-read marker.
     read_minutes = (3 + 5) * 3 * 10
     assert confirm["timeout-minutes"] >= read_minutes + 30

@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt, time::Duration};
 
-use crate::numerics::{CompensatedSum, compensated_sum, count_as_f64};
+use crate::numerics::{LAG_BATCH, compensated_sum, count_as_f64, lag_covariances};
 
 /// Failure to compute ESS per second because the measured duration is zero.
 ///
@@ -196,18 +196,30 @@ impl Autocorrelation {
             return Err(AutocorrelationError::NonFiniteSample { index });
         }
         let origin = samples[0];
+        if max_lag == 0 {
+            // Lag zero is defined exactly once the trace has variation.
+            #[expect(clippy::float_cmp, reason = "test for exact represented constancy")]
+            if samples.iter().all(|&value| value == origin) {
+                return Err(AutocorrelationError::ConstantTrace);
+            }
+            return Ok(Self {
+                values: vec![1.0],
+                sample_count,
+            });
+        }
         let mut centered: Vec<_> = samples.iter().map(|value| value - origin).collect();
-        if centered.iter().any(|value| !value.is_finite()) {
+        // Finite inputs can yield infinite differences, but never NaNs.
+        // The scale doubles as the overflow check.
+        let max_abs = |values: &[f64]| values.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+        let mut scale = max_abs(&centered);
+        if !scale.is_finite() {
             // Opposite-sign extreme values can overflow subtraction. Halving
             // before subtracting is safe here; subsequent scaling cancels it.
             for (delta, value) in centered.iter_mut().zip(samples) {
                 *delta = origin.mul_add(-0.5, value * 0.5);
             }
+            scale = max_abs(&centered);
         }
-        let scale = centered
-            .iter()
-            .map(|value| value.abs())
-            .fold(0.0_f64, f64::max);
         if scale == 0.0 {
             return Err(AutocorrelationError::ConstantTrace);
         }
@@ -218,19 +230,22 @@ impl Autocorrelation {
         for value in &mut centered {
             *value -= mean;
         }
-        let variance_sum = compensated_sum(centered.iter().map(|value| value * value));
-        let mut values = Vec::with_capacity(max_lag + 1);
-        values.push(1.0);
-        // Independent lag sums can run together without reordering the terms
-        // within any sum. Keep the final incomplete batch on the scalar path.
-        let batched_lags = max_lag / 4 * 4;
-        for first_lag in (1..=batched_lags).step_by(4) {
-            values.extend(lag_covariances(&centered, first_lag).map(|sum| sum / variance_sum));
+        // Lag zero is the variance sum. Process it alongside the other lags.
+        let count = max_lag + 1;
+        let mut values = Vec::with_capacity(count);
+        for lag in (0..count).step_by(LAG_BATCH) {
+            let remaining = count - lag;
+            if remaining <= 4 {
+                values.extend_from_slice(&lag_covariances::<4>(&centered, lag)[..remaining]);
+            } else {
+                let sums = lag_covariances::<LAG_BATCH>(&centered, lag);
+                values.extend_from_slice(&sums[..remaining.min(LAG_BATCH)]);
+            }
         }
-        for lag in batched_lags + 1..=max_lag {
-            let covariance_sum =
-                compensated_sum(centered.iter().zip(&centered[lag..]).map(|(a, b)| a * b));
-            values.push(covariance_sum / variance_sum);
+        let variance_sum = values[0];
+        values[0] = 1.0;
+        for value in &mut values[1..] {
+            *value /= variance_sum;
         }
         Ok(Self {
             values,
@@ -293,15 +308,15 @@ impl Autocorrelation {
     /// nonpositive pair is available, including ACFs containing only lag zero.
     /// Returns [`AutocorrelationError::NonPositiveTime`] if the resulting time
     /// is zero or negative. Neither condition is silently clamped or accepted.
+    #[inline]
     pub fn integrated_time(&self) -> Result<IntegratedAutocorrelationTime, AutocorrelationError> {
         let pairs = self.values.as_chunks::<2>().0;
-        let pair_count = pairs
-            .iter()
-            .position(|&[even, odd]| even + odd <= 0.0)
-            .ok_or(AutocorrelationError::TruncationNotFound {
+        let (positive_pairs, _) = pairs.split_once(|&[even, odd]| even + odd <= 0.0).ok_or(
+            AutocorrelationError::TruncationNotFound {
                 max_lag: self.values.len() - 1,
-            })?;
-        let sum = compensated_sum(pairs[..pair_count].iter().scan(
+            },
+        )?;
+        let sum = compensated_sum(positive_pairs.iter().scan(
             f64::INFINITY,
             |minimum_pair, &[even, odd]| {
                 *minimum_pair = minimum_pair.min(even + odd);
@@ -314,7 +329,7 @@ impl Autocorrelation {
         }
         Ok(IntegratedAutocorrelationTime {
             estimate,
-            window: 2 * pair_count - 1,
+            window: 2 * positive_pairs.len() - 1,
             sample_count: self.sample_count,
         })
     }
@@ -447,67 +462,11 @@ impl IntegratedAutocorrelationTime {
     }
 }
 
-/// Sum four successive lag covariances in their original per-lag order.
-///
-/// The estimator supplies centered finite samples and `first_lag + 3 < N`.
-/// The common prefix advances four independent sums; at most three trailing
-/// terms per sum complete the unequal lag lengths without padding or reassociation.
-fn lag_covariances(centered: &[f64], first_lag: usize) -> [f64; 4] {
-    let mut sums = [CompensatedSum::default(); 4];
-    let right = &centered[first_lag..];
-    let common_len = right.len() - 3;
-    for (&left, window) in centered.iter().zip(right.array_windows::<4>()) {
-        for (sum, &right) in sums.iter_mut().zip(window) {
-            sum.add(left * right);
-        }
-    }
-    for (offset, sum) in sums.iter_mut().enumerate() {
-        let lag = first_lag + offset;
-        for (&left, &right) in centered[common_len..]
-            .iter()
-            .zip(&centered[common_len + lag..])
-        {
-            sum.add(left * right);
-        }
-    }
-    sums.map(|sum| sum.total())
-}
-
 #[cfg(test)]
 mod tests {
     use approx::assert_relative_eq;
 
-    use super::{Autocorrelation, compensated_sum, lag_covariances};
-
-    #[test]
-    fn batched_covariances_preserve_scalar_order_and_unequal_tails() {
-        let half_ulp = f64::EPSILON / 2.0;
-        let samples = [
-            1.0, half_ulp, -1.0, half_ulp, 0.25, -0.5, -half_ulp, 0.0, 0.75, -1.0, 1.0, half_ulp,
-        ];
-        // Exercise a one-term common prefix as well as longer prefixes. Each
-        // batch has tails of three, two, one and zero terms; adding padding
-        // or reassociating cancellation-sensitive terms can change the bits.
-        for count in 5..=samples.len() {
-            let input = &samples[..count];
-            for first_lag in 1..count - 3 {
-                for (offset, actual) in lag_covariances(input, first_lag).into_iter().enumerate() {
-                    let lag = first_lag + offset;
-                    let scalar = compensated_sum(
-                        input[..count - lag]
-                            .iter()
-                            .zip(&input[lag..])
-                            .map(|(left, right)| left * right),
-                    );
-                    assert_eq!(
-                        actual.to_bits(),
-                        scalar.to_bits(),
-                        "count={count}, first_lag={first_lag}, lag={lag}"
-                    );
-                }
-            }
-        }
-    }
+    use super::Autocorrelation;
 
     #[test]
     fn monotone_pairs_and_ignored_unpaired_tail() {

@@ -115,10 +115,14 @@ that binds the payload digest and source provenance. The JSON pair is authoritat
 preserve points, bounds, confidence levels when known, units, and coverage. Source/harness inventories use shared versioned fingerprints.
 
 For new local and release measurements, RRT's `performance cargo-fingerprint` records the Cargo profiles, features, configuration and build
-environment as versioned digests. The paired release check compares these digests and the full Criterion lockfile entry across phases.
-The v0.5.3 report retains its original build probe in `tooling/measurement-v0.5.3.toml`. A change to the probe requires a fresh acquisition.
-While the exact v0.5.3 run remains current, `just performance-check` and `just performance-doc` reproduce it with that frozen policy.
-Explicit promotions and successor runs use `tooling/measurement-release-signal.toml`.
+environment as versioned digests. These include path trimming and any lockfile override. The root benchmark profile inherits
+`trim-paths = "all"` from `release`. Check profiler source lookup before taking a new baseline and keep local path maps private.
+For each phase of a paired release, RRT requires exactly one Criterion package in the exported `Cargo.lock`. The `dependency-records` declaration
+checks both the version and the digest of the complete package record for compatibility before timing.
+
+`tooling/performance-report.toml` maps the indexed v0.5.3 run ID to its frozen `tooling/measurement-v0.5.3.toml` policy in `retained-measurements`.
+While that run is current, `just performance-check` and `just performance-doc` reproduce it with its original probes. Explicit promotions and new
+acquisitions always use `tooling/measurement-release-signal.toml`. A change to the probes requires a fresh acquisition.
 
 For a working-tree measurement, the recorded Git revision identifies the base
 commit. The run's `evidence.json` records the SHA-256 of each exported file in
@@ -203,7 +207,7 @@ compatible published predecessor.
 
 #### Starting an approved series
 
-RRT 0.3.7 can verify the accepted candidate after its immutable GitHub Release
+RRT 0.3.8 can verify the accepted candidate after its immutable GitHub Release
 joins the series, provided its tag, commit, workload contract, and preceding
 history match the original acquisition. Use this procedure for a separately
 reviewed new series. [RRT #274](https://github.com/acgetchell/research-repo-tools/issues/274)
@@ -293,7 +297,7 @@ uv run --locked --group dev research-repo-tools release evidence archive inspect
 
 Use the retained complete run and report for performance comparisons. Keep both
 trials and their provenance together.
-[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/candidate-reuse-api.md#public-interfaces)
+[RRT candidate archive interfaces](https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/candidate-reuse-api.md#public-interfaces)
 
 Timing ratios and marginal bounds do not establish significance, convergence, mixing,
 or effective sample size. Research comparisons need invariant-distribution or equilibrium

@@ -2,7 +2,7 @@
 name = "diagnostic-backend-comparison"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 publish = false
 
 # Deliberately independent: candidate dependencies do not enter the library graph.
@@ -25,3 +25,10 @@ harness = false
 
 [lints.rust]
 unsafe_code = "forbid"
+
+# This workspace does not inherit the root profiles managed by RRT.
+[profile.dev]
+trim-paths = "all"
+
+[profile.release]
+trim-paths = "all"

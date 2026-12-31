@@ -1,6 +1,6 @@
 # Developing in Rust
 
-This repository is a single Rust library crate using Rust 1.100.1 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
+This repository is a single Rust library crate using Rust 1.101.0 and edition 2024. Auxiliary tooling uses the installed shared Python baseline through uv.
 
 ## Core Commands
 
@@ -55,7 +55,7 @@ just examples         # Run all examples
 - `just release-version-check` - synchronized release metadata and stable documentation link policy validation
 - `just performance-check` - performance evidence and report validation
 - `just semgrep` - Repository-owned Rust and Python policy rules
-- `just semgrep-test` - Tests for the repository-owned Semgrep rules
+- `just semgrep-test` - Tests for local and shared Semgrep rules
 
 Use the grouped lint aliases for a subset of these checks. Running `just lint` omits `changelog-check`, `notebook-lint`, `actions-check`,
 `release-version-check`, and `performance-check`.
@@ -137,6 +137,11 @@ OSV-Scanner audits `uv.lock`, the root `Cargo.lock`, and `benches/diagnostic_bac
 isolated diagnostic comparison crate. Advisory queries need network access; Go/Rust call analysis is disabled so scans do not execute dependency build code.
 The existing Cargo audit workflow continues to check RustSec advisories separately.
 
+The notebook group uses Pillow 13.0.0 through Matplotlib. Both notebooks write PNG files without using the affected `ImageMath` operations.
+The root `osv-scanner.toml` temporarily accepts [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) until January 12, 2027.
+All other advisories remain enabled. [Issue #262](https://github.com/acgetchell/markov-chain-monte-carlo/issues/262) tracks removal as soon as
+a patched Pillow release is available. Recheck the exception before introducing image inputs or changing how the notebooks use Pillow.
+
 The zizmor, Gitleaks and OSV jobs select one scanner through the setup action's
 `scanner` input. The shared `toolchain sync --tool` and `toolchain export --tool`
 commands use the canonical toolchain declaration to install, verify, and export
@@ -166,8 +171,9 @@ proposed policy, save it separately and use `just security-check-exceptions CAND
 exit confirms the comparison completed. Review all suppressed locations before adopting the policy, then rerun `just security-secrets` to check it.
 
 Criterion saves numeric outlier fences in `tukey.json`. The benchmark archive embeds these files as Base64, which can trigger Gitleaks' generic API key
-rule. The repository's `.gitleaks.toml` matches the encoded numeric field and observed scan-boundary fragments only in the archived
-`docs/performance/runs/runs/<run-id>/run.json`. Other fields in the same archive remain in scope.
+rule. RRT verifies the matched bytes against the archived run and evidence manifest before clearing a finding from the redacted JSON and SARIF.
+Unverified fragments and unrelated fields remain blocking. To audit the native matches, run
+`just security-secrets --include-verified-tukey --output target/security-audit`. This returns a failure when the scanner detects those fields.
 
 ## Local CodeRabbit Review
 
@@ -186,7 +192,7 @@ default `origin/main` is checked against the live remote before review. If the l
 `git fetch origin`; a failed remote lookup also stops review. Explicit local bases such as `main` skip this remote check. The recipes do not fetch or change
 Git state.
 
-Both recipes invoke the published `research-repo-tools==0.3.7` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
+Both recipes invoke the published `research-repo-tools==0.3.8` CLI from the locked `dev` environment. Instruction discovery requires `AGENTS.md` and exactly
 one of `.coderabbit.yml` or `.coderabbit.yaml` at the repository root. Explicit bases are validated as local commits before starting review; empty values,
 whitespace, and leading hyphens are rejected. Output streams directly to the terminal without a wrapper timeout, and failures and interruptions propagate.
 The shared package owns the provider protocol and its process-stub tests.
@@ -205,14 +211,14 @@ branch review will cover every other changed file. Keep the complete preparation
 2. Record the preparation SHA, PR base ref and tip, and unique merge base. In a disposable review worktree at the merge base, stage the preparation
    tree, then restore that one raw path to its base state. Review the staged diff. Every other path must match the preparation commit in content
    and mode, including sibling `evidence.json`, indexes, figures, reports, README, benchmark sources, and interpretation.
-   Use the [RRT 0.3.7 staged comparison commands][rrt-payload-review].
+   Use the [RRT 0.3.8 staged comparison commands][rrt-payload-review].
 3. Follow the [push gate's helper invocation][payload-helper] to run `just review "$base_ref"` in the staged review worktree. The installed
    `pr-push-gate/scripts/benchmark_review.py` writes a success receipt to stdout and the review log to stderr. Save them as `receipt.json` and
    `review.log` in a fresh evidence directory outside both worktrees. Retain the preparation SHA, base ref, tip and merge base, excluded path,
    preflight result, trusted digests and terminal review record. Require a fresh completion listing every staged sibling and zero skipped files.
    A skipped sibling blocks the push. Use full branch review when the comparison is unavailable. Run security, CI and scientific checks on the full preparation.
 
-[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.7/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
+[rrt-payload-review]: https://github.com/acgetchell/research-repo-tools/blob/v0.3.8/docs/REUSING_BENCHMARKS.md#reviewing-a-large-archived-payload
 [payload-helper]: https://github.com/acgetchell/dotfiles/blob/c5696b91e710f133b24f0dc9c57908a47867f1fe/agents/.agents/skills/pr-push-gate/references/benchmark-review.md
 
 ### CodeRabbit CLI
@@ -227,12 +233,48 @@ completion status, valid fixes, and skipped findings with brief reasons.
 If the provider skips files, RRT reports the count and any paths and reasons the provider supplied.
 An incomplete review blocks the push even with zero findings.
 
-## Rust 1.100.1 Baseline
+## Rust 1.101.0 Baseline
 
-The MSRV, contributor/CI toolchain, Clippy baseline, and independent diagnostic-backend workspace use Rust 1.100.1. This upgrade follows the official
-[release announcement](https://github.com/rust-lang/rust/releases/tag/1.100.1). No new language or library APIs are adopted in this tooling update; the
-scientific arithmetic policy and earlier feature decisions remain in effect. The full validation gate covers the compiler, Clippy, rustfmt, rustdoc,
-tests, examples, and benchmark compilation on the local validation platform.
+The contributor and CI toolchain, both Cargo minimums and Clippy use [Rust 1.101.0](https://github.com/rust-lang/rust/blob/1.101.0/RELEASES.md).
+
+- **Proposal product alignment.** `SiteProduct::shift_left` uses [`u128::funnel_shl`](https://doc.rust-lang.org/std/primitive.u128.html#method.funnel_shl)
+  to carry bits from the low word into the high word. Aligning nearby exponents takes zero to three bits. The zero shift preserves both words.
+  A unit test checks every shift against exact doubling. Floating-point rounding and acceptance rules are unchanged.
+- **Autocorrelation truncation.** `Autocorrelation::integrated_time` uses
+  [slice `split_once`](https://doc.rust-lang.org/std/primitive.slice.html#method.split_once) to retain complete lag pairs before the first nonpositive pair sum.
+  The retained slice determines both the monotone sum and the lag window.
+- **Nonzero conversions.** The new array and slice conversions validate all elements together. Keep individual checks for proposal site counts.
+  A zero forward count is an error, while a zero reverse count represents a valid move with no reverse transition.
+- **Sampling hints.** In `chain.rs`, recheck `#[inline(always)]` on `log_acceptance_ratio` and `step_with_mode` together. In local trials
+  forcing the ratio alone slowed by-value sampling. The pair improved the 100-step run and online statistics compared with ordinary
+  inlining, with a small cost in some thinning cases. Keep ordinary `#[inline]` on the three validation helpers and the final comparison.
+  Keep `cold_path()` on validation errors and preserve the uniform draw even on guaranteed acceptance.
+  Recheck the full stepping suite, including manual accumulation. In local Rust 1.101.0 trials on Apple M4 Max, inlining only the checks
+  slowed that workload. Adding the ratio calculation improved it in both run orders. The default bench profile produced the same machine
+  code with and without `#[optimize(speed)]` on the tested sampling and autocorrelation paths.
+- **Diagnostic hints.** Check `OnlineStats::try_push` together with its trait adapter, finite-sample check, update and result validation.
+  Partial inlining slowed some callers. In local trials, direct updates sped up before the by-value sampler did. Inlining
+  `Sampler::run_observing_into` improved that caller too. Measure binning separately because the accumulators share helpers.
+  For traces, distinguish row insertion from column reads. For autocorrelation, the hint on `integrated_time` targets the scan of an
+  existing ACF. The much larger cost of estimating the ACF showed no consistent improvement from explicit inlining.
+- **Inlining strength.** Ordinary `#[inline]` on `inverse_normal_lower_tail` and `step_delayed_with_mode` produced the same benchmark
+  executables as `#[inline(always)]` in separate Rust 1.101.0 trials on Apple M4 Max. Recheck rank normalization with continuous and
+  tied samples. Compare delayed sampling on both flat and varying targets.
+  Forcing the covariance and compensated-sum helpers gave no repeatable improvement in the autocorrelation suite.
+- **R-hat and ranks.** Check odd chain counts as well as odd draw counts. Split R-hat advances four half-chain sums together and
+  handles an unpaired chain separately. With distinct retained ranks, each lower-tail score also gives its reflected upper-tail score.
+  Tied draws use one score per average rank. Combined R-hat can reuse the retained ordering for folding, but the median must include
+  every original draw, even a middle draw omitted from the split moments.
+- **Autocovariance batches.** When tuning `LAG_BATCH`, compare short traces, small lag budgets and long correlated chains.
+  Twelve lags per pass beat eight and sixteen on long traces in local Apple M4 Max trials. The first batch includes the variance.
+  Keep each lag's products in sample order and each split-chain division before the sum over halves. Check the ESS stopping pair
+  at batch boundaries, including the sign of its even term.
+- **Cargo profiles.** RRT sets [`trim-paths = "all"`](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths) for `dev` and `release`
+  at the root. The independent `benches/diagnostic_backends` workspace declares the same settings locally. Until
+  [RRT #417](https://github.com/acgetchell/research-repo-tools/issues/417) lands, `just test-python` checks that both workspaces agree.
+  In both, `test` inherits from `dev` and `bench` from `release`. Leave `build.profile` and `install.profile` unset to preserve per-command defaults.
+  Keep `*.trim-paths.json` files private because they contain local paths. Check source lookup before profiling.
+- **Git dependencies.** RRT defaults `CARGO_NET_GIT_FETCH_WITH_CLI` to `true` for managed Cargo commands and CI exports. Keep Git on `PATH`.
 
 ### Retained Rust 1.99 Decisions
 
@@ -246,7 +288,7 @@ The [Rust 1.99.1 patch](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/) fixe
 
 | Surface | Decision |
 | --- | --- |
-| Iterator improvements | Adopt through the toolchain upgrade. The ACF batching loop already uses `RangeInclusive` with `step_by`; Rust 1.99 improves inclusive-range iteration and adds `FusedIterator` to `StepBy` over fused iterators. Existing loops need no rewrite, and the crate does not inspect exhausted inclusive-range bounds. No performance gain is claimed without measurements. |
+| Iterator improvements | Rust 1.99 improves inclusive-range iteration and adds `FusedIterator` to `StepBy` over fused iterators. The crate does not inspect exhausted inclusive-range bounds. No performance gain is claimed without measurements. |
 | Compiler diagnostics and Clippy | Keep the warning policy, add `#[must_use]` to four borrowed diagnostic accessors, and adopt `assert_is_empty` suggestions for more informative test failures. Resolve six `suboptimal_flops` findings with correctly rounded `mul_add` in warmup, the AS 241 central-region argument, and example moments. Independent numerical references and an exact cancellation regression validate the changed rounding; no measured speedup is claimed. Two test-scoped `mut_mut` expectations retain coverage of mutable-reference blanket implementations; reborrowing would test the underlying owned implementations instead. The compiler also catches zero-size chunk/window calls. Raw-borrow and runtime-symbol diagnostics need no extra configuration. |
 | Cargo CI compilation | Use Cargo's new default, which disables incremental compilation when `CI` is set. GitHub Actions supplies that environment variable, and the workflows do not override incremental compilation. Local `just ci` keeps local defaults unless invoked with `CI=true`. |
 | Cargo profiles and workspace inheritance | Keep current profiles and dependency declarations. The new `debug` profile currently matches `dev`; switching provides no present benefit. Neither Cargo workspace inherits dependencies, so edition-2024 overrides of inherited `default-features` have no application here. |
@@ -276,6 +318,7 @@ The existing feature decisions below remain applicable and follow the official
 
 Follow [contributor setup](../../CONTRIBUTING.md#development-environment-setup) for the initial uv-only bootstrap. Thereafter, `just setup` delegates to the
 pinned shared installer. `just tools-check` checks existing installations without synchronization or Python downloads.
+Use `just tools-check --tool cargo --json` for a machine-readable check of the minimal Rust toolchain used by the publisher.
 
 The authoritative declarations are `[tool.uv].required-version`, the installed shared Python baseline, `rust-toolchain.toml`, and
 `[tool.research-repo-tools.toolchain.cargo]`. With `toolchain.inherit-python = true`, `.python-version` and `project.requires-python` are checked mirrors.
@@ -300,34 +343,42 @@ The shared scan and fixture launcher owns the unlimited Linux stack workaround f
 [Semgrep #11979](https://github.com/semgrep/semgrep/issues/11979). OSV and Dependabot cover the unified Python lock.
 
 Run `just semgrep-validate` after changing rule definitions or selection. The scanner can contact Semgrep for the rule-lint pack.
-RRT supplies the selected checkout credential, GitHub Script interpolation and locked uv rules and their fixtures. The trusted Dependabot caller
-requires `pull_request_target`, so the blanket event prohibition remains disabled. Run `just semgrep-test` for the shared and local fixtures.
+RRT supplies rules and fixtures for external action SHAs and version comments, checkout credentials, GitHub Script interpolation and locked uv syncs.
+The trusted Dependabot caller requires `pull_request_target`, so the blanket event prohibition remains disabled.
+Run `just semgrep-test` for the shared and local fixtures.
 
 `just semgrep` runs the shared strict scanner with one native invocation per bounded batch and paired JSON/SARIF reports under `target/security/semgrep/`.
-Its explicit Git glob patterns cover the paths governed by `semgrep.yaml`; the consumer scope test requires both declarations to stay aligned.
+The consumer scope test checks its Git globs against the combined local and shared rules, including workflow and composite action paths.
 The SARIF workflow runs that same recipe, verifies report currentness through `semgrep check-reports`, and preserves the findings/failure gate even when
 valid reports are uploaded. RRT owns batching, report validation, stale-report rejection, and the scanner environment.
 
 ### Adopt a shared tooling release
 
-- To select an exact RRT release, run `just shared-python-plan VERSION`, review the preview, and apply it with `just shared-python-update VERSION`. The
-  apply step updates the dev, notebook and tooling pins, Python mirrors, `uv.lock`, `.venv` and the notebook kernel. Then align the version in the
-  `tooling` source selection in `dependency-sources.toml`.
-- For routine maintenance, `just update` and `just update-python-dependencies` can adopt a newer RRT release compatible with the current Python
-  requirements. The updater advances the exact pins and source selection together. Use the standalone recipes when the Python baseline changes.
+Review the proposed Rust channel first. If it changes, align the explicit MSRV in `clippy.toml` before previewing the upgrade.
+RRT checks Clippy for conflicts and updates the Rust channel, root Cargo profiles and both Cargo minimums.
+The `rust-msrv-projects` entry selects the independent `diagnostic-backends` project in `dependency-sources.toml`.
 
-Both paths inherit the Rust channel and root Cargo MSRV through `inherit-rust` and `inherit-rust-msrv`. Review compiler changes before applying them.
-Keep the MSRV in `clippy.toml` and `benches/diagnostic_backends/Cargo.toml` aligned. Run `just tools-check` to check the installed toolchain.
+| Selection | Preview | Apply the reviewed plan |
+| --- | --- | --- |
+| Exact published version, including a Python migration | `just shared-python-plan VERSION` | `just shared-python-update VERSION PLAN_ID` |
+| Newest compatible supplier | `just shared-python-plan` | `just shared-python-update auto PLAN_ID` |
 
-After either path, align the isolated native CI signer's uv version, RRT pin and resolution cutoff in `ci.yml`. Choose a cutoff after the required uploads.
-The release controller and hosted workflow runtime use the project lock. Update `dependabot-auto-merge.yml` to use the reviewed release commit
-for the reusable workflow.
+Review the isolated signer's uv version, RRT pin and resolution cutoff and the reusable Dependabot workflow's release commit.
+Use the ID printed by the matching preview. Rerun the preview if the inputs change. Routine dependency updates stop when a workflow edit needs review.
+The release controller and hosted runtime use the project lock.
+
+Exact adoption refreshes the dev, notebook and tooling pins, Python mirrors, `uv.lock`, `.venv` and notebook kernel. Then align the
+`tooling` source version in `dependency-sources.toml`. Automatic selection updates the source declaration too. Run `just update-python-dependencies`
+after automatic selection to reconcile the rest of the dependencies and inherited Rust settings. Check the installed tools with `just tools-check`
+and verify the declared jobs online with `just shared-python-workflows-check`.
 
 ### Clean managed tools
 
-`just tools-clean` previews obsolete installations in the shared package-owned tool store without deleting them. Include other consumers with repeated
-`--keep-root PATH` arguments before reviewing the plan; pass `--apply` only to execute that cleanup. The shared implementation preserves declared,
-newer, and unknown installations and environments referenced by retained consumers. `just clean` remains the separate build-artifact cleanup command.
+Preview `just clean --dry-run` before removing obsolete managed tools, old Python coverage data and stale reviews. Include each other checkout
+that shares the tool store with `--keep-root PATH`. Stop active writers and repeat the command without `--dry-run` to apply the plan and let uv
+prune unused entries from its shared cache. RRT preserves current coverage reports.
+
+`just tools-clean` previews only obsolete tool installations and accepts `--apply`. Use `just clean-build` to run Cargo's build cleanup separately.
 
 The [migration record](shared-maintenance-migration.md) covers the extraction in #166 and the retained consumer and scientific evidence.
 

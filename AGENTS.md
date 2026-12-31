@@ -101,8 +101,8 @@ changing numerical semantics, or changing acceptance/error behavior.
 
 ### Rust
 
-- The current MSRV and pinned contributor/CI toolchain are Rust 1.100.1. Keep `Cargo.toml`, `rust-toolchain.toml`, and `clippy.toml` aligned when that baseline
-  changes deliberately.
+- The current MSRV and pinned contributor/CI toolchain are Rust 1.101.0. Keep both Cargo manifests, `rust-toolchain.toml` and `clippy.toml` aligned.
+  The root dev and release profiles inherit RRT's `trim-paths = "all"` policy.
 - Prefer borrowed APIs by default: take references (`&T`, `&mut T`, `&[T]`) as arguments and return borrowed views (`&T`, `&[T]`) when possible. Only take
   ownership or return `Vec`/allocated data when required.
 - The five `f64::algebraic_{add,sub,mul,div,rem}` methods are forbidden throughout repository-owned Rust. Ordinary IEEE-754 arithmetic and deliberate
@@ -116,7 +116,7 @@ changing numerical semantics, or changing acceptance/error behavior.
 
 ### Python Tooling
 
-- Use the exact published `research-repo-tools==0.3.7` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
+- Use the exact published `research-repo-tools==0.3.8` registry pin. This is a non-package uv environment; reusable support implementations and generic tests
   belong upstream. Keep MCMC workload policy in `tooling/` and consumer checks in `tests/tooling/`.
   The shared changelog CLI owns prepared citation-date selection through `changelog.date-source = "citation"`.
 - The immutable v0.5.2 tag preserves the
@@ -133,17 +133,18 @@ changing numerical semantics, or changing acceptance/error behavior.
   Run managed tools through the Just recipes or `research-repo-tools toolchain run --`; do not add duplicate installers or version parsing.
   The SARIF converters use the same shared Cargo
   catalog. See [the migration record](docs/dev/shared-maintenance-migration.md).
-- Adopt a newer shared package and its Python baseline with `just shared-python-plan VERSION`, then `just shared-python-update VERSION`. These standalone
-  commands update the dev, notebook and tooling pins, shared Python tools, Python mirrors, lockfile, environment and notebook kernel. Do not manually bump the
-  Python mirrors or add independent pytest, Ruff, or Ty version constraints.
-  After standalone adoption, align `dependency-sources.toml` with the new pin. The Python dependency updater handles that alignment when it adopts a newer
-  compatible supplier. For either path, align the isolated release runners' exact pin and resolution cutoff and the reusable Dependabot workflow's commit.
-  Let uv select a package-compatible Python for the isolated runners. Keep `inherit-rust` and `inherit-rust-msrv` enabled. When the channel advances,
-  review the MSRV change and align `clippy.toml` and `benches/diagnostic_backends/Cargo.toml` with the root manifest.
+- For an exact upgrade, run `just shared-python-plan VERSION`, review the diff and run `just shared-python-update VERSION PLAN_ID`.
+  Align the explicit `clippy.toml` MSRV with the proposed compiler before previewing a compiler change. Keep `inherit-rust`, `inherit-rust-msrv` and
+  `rust-msrv-projects = [ "diagnostic-backends" ]` enabled. Let RRT update both Cargo minimums, the Rust channel, Python pins, mirrors, lockfile,
+  environment and notebook kernel. Align `dependency-sources.toml` after standalone adoption.
+  For a compatible supplier update, use `just shared-python-plan` and `just shared-python-update auto PLAN_ID` to include the source declaration.
+  Review the isolated CI signer's uv version, package and cutoff and the Dependabot workflow commit. Verify with `just shared-python-workflows-check`.
+  Let uv select a compatible Python for the signer. Do not manually bump Python mirrors or add independent pytest, Ruff or Ty constraints.
 - Request RRT's `semgrep` extra only in `dev`. Preserve the native-wheel requirement, RRT's shared overrides, the PyJWT floor and Python 3.15 Windows wheels.
   Semgrep declares its own OpenTelemetry family. The shared Semgrep commands own scanner execution, fixtures, and the Linux stack-limit
   workaround.
-  SARIF uses the same `just semgrep` scan and the shared current-report gate; keep its explicit Git glob scope aligned with the project rule paths.
+  SARIF uses the same `just semgrep` scan and the shared current-report gate. Keep the Git globs aligned with both local and shared rule paths,
+  including RRT's external action SHA and version comment rules.
   Use `just semgrep-validate` for rule changes. Shared validation, fixtures and scans verify the scanner selected by the root lock.
 - When repository tooling pins lag behind an available stable release, run `just update` and retain its reviewed manifest and lockfile changes. An installed
   newer uv conflicting with `[tool.uv].required-version` is a reason to update the repository, not to keep using an older uv for validation. The update recipe
@@ -168,6 +169,7 @@ changing numerical semantics, or changing acceptance/error behavior.
   The SARIF workflow requires online audits and runs a plain findings gate before report generation; keep both steps on the same canonical recipe.
 - `just security` runs the shared OSV and Gitleaks gates. Keep scanner versions in `[tool.research-repo-tools.toolchain.binaries]`, maintained lockfile scope in
   `audit`, and full-history checkout in the Gitleaks workflow. Scans fail on findings or invalid reports; use only the shared redacted secret reports.
+  RRT verifies archived Criterion Tukey matches against the scanned evidence. Keep the native scanner's defaults and avoid regex exceptions for these fields.
   These network/full-history checks run in separate security workflows rather than `just check` or the platform `just ci` matrix.
 
 ## Common Commands
@@ -178,6 +180,8 @@ just ci               # Final commit/push validation (checks + tests + examples)
 just fix              # Apply formatters/auto-fixes (mutating)
 just lint             # Grouped lint aliases (code + docs + config)
 just setup            # Install managed tools and verify system prerequisites
+just clean --dry-run  # Preview shared cleanup, including obsolete tools, coverage and reviews
+just clean-build      # Remove Cargo build artifacts
 just sync             # Synchronize the locked development environment
 just audit            # Audit maintained Python and Rust lockfiles for vulnerabilities
 just update           # Update dependencies, managed Cargo tools, and tool pins

@@ -94,8 +94,9 @@ jobs:
   fetch:
     needs: runtime
     runs-on: ubuntu-24.04
-    # Allow the staged file downloads to finish their bounded retries.
-    timeout-minutes: 210
+    # RRT shares 300 minutes across inventory checks, recovery and downloads.
+    # Reserve 30 more for setup, upload and failure reporting.
+    timeout-minutes: 330
     permissions:
       actions: read
       contents: write

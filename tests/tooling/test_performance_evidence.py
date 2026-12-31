@@ -8,6 +8,9 @@ from pathlib import Path
 import pytest
 from research_repo_tools.cli import main
 from research_repo_tools.just_inspect import dry_run
+from research_repo_tools.performance_reports import load_report_plan
+
+from tests.tooling.support_evidence import RETAINED_V053, initial_report_configuration
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT = "docs/performance/current.md"
@@ -21,12 +24,12 @@ def _project(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "pyproject.toml",
         "uv.lock",
         ".python-version",
-        CONFIGURATION,
         "tooling/measurement-release-signal.toml",
     ):
         destination = root / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes((ROOT / name).read_bytes())
+    (root / CONFIGURATION).write_bytes(initial_report_configuration())
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", sys.prefix)
 
 
@@ -49,24 +52,19 @@ def test_unrelated_recipes_ignore_unreadable_performance_pointer(tmp_path: Path)
     assert "cargo fmt" in dry_run(tmp_path, "fmt-check").stderr
 
 
-def test_only_retained_v053_report_uses_the_original_declaration(tmp_path: Path) -> None:
-    """New evidence must use the active policy even while v0.5.3 is the latest report."""
-    shutil.copyfile(ROOT / "justfile", tmp_path / "justfile")
-    latest = tmp_path / "docs/performance/runs/latest.json"
-    latest.parent.mkdir(parents=True)
-    latest.write_bytes(
-        b'{\n  "run": {\n    "baseline": "v0.5.2",\n    "current": "v0.5.3",\n'
-        b'    "id": "8b1c72b02458bd215d6eff0f58dfb8720bcd807ac7238e440e9146e3e6c104fa"\n'
-        b'  },\n  "schema": "research-repo-tools/latest-run/v1"\n}\n'
-    )
-    original = "tooling/performance-report-v0.5.3.toml"
-    assert original in dry_run(tmp_path, "performance-check").stderr
-    assert original in dry_run(tmp_path, "performance-doc", ["--check"]).stderr
-    promotion = dry_run(tmp_path, "performance-doc", ["--payload", "run.json", "--manifest", "evidence.json"])
-    assert CONFIGURATION in promotion.stderr
-    latest.write_bytes(latest.read_bytes().replace(b"8b1c72b0", b"0b1c72b0"))
-    assert CONFIGURATION in dry_run(tmp_path, "performance-check").stderr
-    assert CONFIGURATION in dry_run(tmp_path, "performance-doc").stderr
+def test_only_retained_v053_report_uses_the_original_declaration() -> None:
+    """Offline checks reproduce v0.5.3, but explicit promotion always enforces the active policy."""
+    assert not load_report_plan(ROOT, CONFIGURATION).changed_paths
+    with pytest.raises(ValueError, match="scheduled acquisition declaration changed"):
+        load_report_plan(ROOT, CONFIGURATION, payload=f"{RETAINED_V053}/run.json", manifest=f"{RETAINED_V053}/evidence.json")
+
+
+def test_retained_measurement_requires_its_indexed_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _project(tmp_path, monkeypatch)
+    shutil.copyfile(ROOT / CONFIGURATION, tmp_path / CONFIGURATION)
+    result = _check(tmp_path)
+    assert result.returncode != 0
+    assert "retained measurements require indexed runs" in result.stderr
 
 
 def test_empty_active_series_passes_without_writing_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

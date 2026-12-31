@@ -77,7 +77,6 @@ Update the tree whenever tracked paths or the generated layout change.
 │       ├── verify-release.yml
 │       └── zizmor.yml
 ├── .gitignore
-├── .gitleaks.toml
 ├── .python-version
 ├── .taplo.toml
 ├── AGENTS.md
@@ -169,6 +168,7 @@ Update the tree whenever tracked paths or the generated layout change.
 ├── notebooks/
 │   ├── diagnostic_plots.ipynb
 │   └── ising_trace_analysis.ipynb
+├── osv-scanner.toml
 ├── pyproject.toml
 ├── rumdl.toml
 ├── rust-toolchain.toml
@@ -245,9 +245,6 @@ Update the tree whenever tracked paths or the generated layout change.
 │       │   ├── erased_error.rs
 │       │   ├── typed_error.rs
 │       │   └── unwrap_expect.rs
-│       ├── github-actions/
-│       │   ├── composite_action.yml
-│       │   └── workflow_actions.yml
 │       ├── docs/
 │       │   └── check_fix_order.md
 │       ├── tests/
@@ -271,7 +268,6 @@ Update the tree whenever tracked paths or the generated layout change.
 │   ├── performance-publication.toml
 │   ├── performance-release-interpretation.md
 │   ├── performance-release.toml
-│   ├── performance-report-v0.5.3.toml
 │   ├── performance-report.toml
 │   ├── release-evidence.toml
 │   └── release-workflow.toml
@@ -305,12 +301,13 @@ Update the tree whenever tracked paths or the generated layout change.
   Published shared setup and fixture checks select the scanner from the locked consumer environment; the temporary version adapter from #222 is retired.
   `measurement-release-signal.toml` owns complete-run workload policy; `performance-release.toml` connects preparation, acquisition and publication,
   and `performance-publication.toml` selects the README view.
-  `measurement-v0.5.3.toml` and `performance-report-v0.5.3.toml` reproduce the original v0.5.3 report while it remains current.
+  `performance-report.toml` maps the archived v0.5.3 run to its original `measurement-v0.5.3.toml` declaration for offline reproduction.
   `performance-release-interpretation.md` supplies the new publication's scientific scope and limits of the two-trial schedule.
 - `tests/tooling/` — focused consumer configuration, command wiring, workload lifecycle, release policy, evidence transition and notebook checks.
 - `.github/settings/` — reviewed deployment-policy payloads; live account configuration and read-back evidence remain separate maintainer actions.
   Reusable implementation and generic regressions live in the pinned shared package.
 - `.gitattributes` — prevents checkout text conversion of byte-sensitive retained reports and scientific JSON fixtures used in provenance hashes.
+- `osv-scanner.toml` — temporary, advisory-specific exceptions for the dependency audit.
 - Root configuration files (`Cargo.toml`, `rust-toolchain.toml`, `.python-version`, `pyproject.toml`, `uv.lock`, `justfile`, `semgrep.yaml`, `dprint.json`,
   `rumdl.toml`, `typos.toml`, `.config/nextest.toml`) — build, validation, formatting, release, and project-rule configuration.
 
@@ -366,7 +363,8 @@ chain selection, and regular sample spacing. Independent arithmetic, numerical-b
 
 Defines `SplitRhat`, `RankNormalizedSplitRhat`, `FoldedRankNormalizedSplitRhat`, `CombinedRhat`, and their shared `SplitRhatError` for borrowed scalar chains.
 This module owns input checks, splitting, rank-normal scores, folding, within/between variance estimation, and explicit degeneracy errors.
-It uses `ranks.rs` for shared average-rank tie grouping and the rank precision bound.
+It also maps the sorted original draws to retained split positions for the shared R-hat and bulk ESS calculation.
+It uses `ranks.rs` for indexed sorting, average-rank tie grouping, order statistics, and the rank precision bound.
 It does not own warmup selection, chain execution, or plotting.
 `tests/combined_rhat.rs` checks pinned posterior fixtures in `tests/fixtures/combined_rhat.json`, reproduced in Python by `generate_combined_rhat.py`
 in that directory, including scale-only sensitivity, odd lengths, folded degeneracy, extreme finite arithmetic, and preserved component failures.
@@ -384,8 +382,10 @@ and rank-count rejection before allocation.
 Defines `EssEstimate`, `EssEstimator`, `TailEss`, `MeanMcse`, `QuantileMcse`, `MonteCarloError`, `DiagnosticTiming`, and `DiagnosticTimingError`. Owns split
 multi-chain autocovariances, raw/ranked/indicator ESS, original-unit mean/quantile uncertainty, retained-count ratios, and checked workload rates. Reuses
 `convergence.rs`'s private accepted-input and rank-normal-score infrastructure, backed by `ranks.rs`. Constant individual halves are allowed for ESS;
-R-hat policy is unchanged. Quantile
-MCSE uses statrs' regularized beta CDF with bounded, checked inversion; default statrs features are disabled. `tests/ess.rs` checks pinned ArviZ fixtures in
+R-hat policy is unchanged. `MultiChainDiagnostics` shares the original draw ordering, retained normal scores, and ESS results across metrics.
+`QuantileDiagnostics` preserves indicator ESS when MCSE is unavailable. `tests/ess.rs` checks agreement with the standalone estimators.
+Quantile MCSE uses statrs' regularized beta CDF with bounded, checked inversion. Default statrs features are disabled.
+`tests/ess.rs` checks pinned ArviZ fixtures in
 `tests/fixtures/ess.json`, reproduced by the isolated `generate_ess.py`, plus numerical ranges and typed failures. `tests/proptest_ess.rs` checks affine unit
 changes, chain/time reordering, ties, and nonlinear monotone rank transforms. `tests/public_api.rs` checks crate-root/prelude imports and owned results after
 borrowed storage drops. `tests/tooling/test_ess_fixture.py` protects fixture provenance, tolerances, case/metric inventories, and drift rejection.
@@ -393,9 +393,10 @@ Plotting and scientific stopping policies belong to callers.
 
 ### `src/ranks.rs`
 
-Defines `PooledRanks` and `PooledRankError` for original-chain plotting data. Owns shared average-tie grouping, order reconstruction, and the rank precision
-bound reused by `convergence.rs`; normal-score transformation remains with convergence diagnostics. Plot data accept nonempty unequal-length or constant
-chains and preserve every original draw, unlike split estimators. `tests/pooled_ranks.rs` covers public contracts and pinned prefix evidence in
+Defines `PooledRanks` and `PooledRankError` for original-chain plotting data. Owns shared average-tie grouping, order reconstruction, the rank precision
+bound and adjacent order statistics for folding and quantile cutoffs. Normal-score transformation remains with convergence diagnostics.
+Plot data accept nonempty unequal-length or constant chains and preserve every original draw.
+`tests/pooled_ranks.rs` covers public contracts and pinned prefix evidence in
 `tests/fixtures/diagnostic_plots.json`. Its isolated `generate_diagnostic_plots.py` reuses exact ESS fixture inputs with SciPy ranks and ArviZ estimators;
 it can also independently verify example-exported prefixes. `tests/tooling/test_ess_fixture.py` protects retained prefix evidence against drift;
 `tests/tooling/test_notebooks.py` checks notebook identity/count/timing rejection, explicit missing values, and byte-exact evidence retention.
@@ -405,8 +406,8 @@ No rendering dependencies enter the library.
 
 Owns crate-private compensated summation and count-to-float conversion shared by autocorrelation, convergence, ESS/MCSE, continuous-proposal checks, and
 streaming statistics, plus the AS 241 inverse-normal approximation for rank normalization. These arithmetic primitives introduce no public API or statistical
-policy. Each calling module owns validation and bounds; the ACF retains its specialized multi-lag traversal while sharing the same ordered accumulator.
-Numerical helper tests live with this module.
+policy. Autocorrelation and split-chain ESS share a traversal that keeps an independent compensated sum for each lag. Each caller owns validation,
+normalization, and truncation. Numerical helper tests live with this module.
 
 ### `src/observable.rs`
 
