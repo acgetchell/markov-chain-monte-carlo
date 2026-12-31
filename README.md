@@ -145,6 +145,7 @@ just                  # List all public recipes, arguments, and descriptions
 | Small states returned by value | [`Proposal`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/trait.Proposal.html) and `Chain::step` |
 | Expensive state copies, with reliable rollback | [`ProposalMut`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/trait.ProposalMut.html) and `Chain::step_mut` |
 | Score a concrete move before mutation | [`DelayedProposal`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/trait.DelayedProposal.html) and `Chain::step_delayed` |
+| Keep plan metadata if a delayed transition fails | `step_delayed_with_error_info` on `Chain` or `Sampler` |
 | Model and bias log weights | [`AdditiveTarget`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/struct.AdditiveTarget.html) |
 | Repeated runs, chunks, thinning, or observation | [`Sampler`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/struct.Sampler.html) |
 | Resume against a checked target | [`ChainCheckpoint`](https://docs.rs/markov-chain-monte-carlo/latest/markov_chain_monte_carlo/struct.ChainCheckpoint.html) |
@@ -182,7 +183,7 @@ No Cargo features are enabled by default. Scalar diagnostics need no optional fe
 | Feature | Capability |
 | --- | --- |
 | `benchmarks` | Fixed Rosenbrock, Neal's funnel, Gaussian mixture, and banana `BenchmarkTarget` presets |
-| `serde` | Serialize chains/samplers as checkpoints and deserialize `ChainCheckpoint` for validated resume |
+| `serde` | Save chain and sampler checkpoints, restore `ChainCheckpoint` for validated resume, and round-trip `Step<I>` and `DiscreteProposalRatio` |
 | `tracing` | DEBUG loop spans and TRACE events for completed transitions |
 
 <a id="tracing-setup"></a>

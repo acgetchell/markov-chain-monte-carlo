@@ -179,6 +179,8 @@ Update the tree whenever tracked paths or the generated layout change.
 │   ├── autocorrelation.rs
 │   ├── benchmarks.rs
 │   ├── chain.rs
+│   ├── chain/
+│   │   └── step_serde.rs
 │   ├── continuous_testing.rs
 │   ├── convergence.rs
 │   ├── diagnostics.rs
@@ -218,6 +220,7 @@ Update the tree whenever tracked paths or the generated layout change.
 │   ├── proptest_convergence.rs
 │   ├── proptest_ess.rs
 │   ├── proptest_validators.rs
+│   ├── step_telemetry.rs
 │   ├── tracing.rs
 │   ├── tooling/
 │   │   ├── __init__.py
@@ -440,7 +443,7 @@ This module owns:
 
 - current state and current log-probability
 - accepted/rejected counters
-- invariant-preserving delayed-step telemetry and its read-only accessors
+- completed step telemetry and opt-in plan metadata for failed delayed attempts
 - by-value `step`
 - in-place `step_mut`
 - state accessors and replacement helpers
@@ -448,6 +451,9 @@ This module owns:
 - feature-gated `tracing` events after completed transitions, including no-proposal self-loops
 
 Algorithmic correctness belongs here. Higher-level convenience APIs should only move into `Chain` when they are fundamental to a single chain's state.
+
+`src/chain/step_serde.rs` implements checked serialization for completed steps and discrete proposal ratios.
+`tests/step_telemetry.rs` exercises downstream JSON round trips, failure metadata, rollback and seeded equivalence with ordinary stepping.
 
 ### `src/sampler.rs`
 
